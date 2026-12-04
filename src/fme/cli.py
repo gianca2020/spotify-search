@@ -1,3 +1,5 @@
+import os
+
 import click
 
 from fme.db import Database
@@ -47,7 +49,6 @@ def sync(
     if only:
         videos = [v for v in videos if v.id == only]
 
-    import os
     os.makedirs("data", exist_ok=True)
     db = Database(_DB_PATH)
     unseen_ids = db.unseen_videos([v.id for v in videos])
@@ -65,3 +66,37 @@ def sync(
 
     for v in unseen:
         db.mark_seen(v)
+
+
+@main.command("spotify-check")
+@click.option("--playlist", default="fme test", show_default=True, help="Name of the test playlist.")
+def spotify_check(playlist: str) -> None:
+    """Verify Spotify auth and add Mazzy Star 'Fade Into You' to a test playlist."""
+    from fme.spotify import SpotifyClient
+
+    client_id = os.environ.get("SPOTIFY_CLIENT_ID", "")
+    if not client_id:
+        raise click.ClickException(
+            "SPOTIFY_CLIENT_ID is not set. Add it to your .env file."
+        )
+
+    click.echo("Connecting to Spotify…")
+    client = SpotifyClient.from_auth(client_id)
+
+    click.echo(f"Getting or creating playlist '{playlist}'…")
+    playlist_id = client.get_or_create_playlist(playlist, public=False)
+
+    existing = client.playlist_track_ids(playlist_id)
+
+    track_id = client.search_track("Fade Into You", "Mazzy Star")
+    if not track_id:
+        raise click.ClickException("Could not find 'Fade Into You' by Mazzy Star on Spotify.")
+
+    if track_id in existing:
+        click.echo("'Fade Into You' by Mazzy Star is already in the playlist — nothing added.")
+    else:
+        client.add_tracks(playlist_id, [track_id])
+        click.echo(
+            f"Added 'Fade Into You' by Mazzy Star to playlist '{playlist}'.\n"
+            f"https://open.spotify.com/playlist/{playlist_id}"
+        )
