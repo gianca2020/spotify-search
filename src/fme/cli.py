@@ -58,8 +58,43 @@ def sync(
         unseen = unseen[:limit]
 
     click.echo(f"{len(unseen)} new video(s) found.")
+
+    groq_key = os.environ.get("GROQ_API_KEY", "")
+
     for v in unseen:
-        click.echo(f"  {v.id}  {v.url}")
+        click.echo(f"\n  {v.id}  {v.url}")
+
+        transcript = ""
+        if groq_key:
+            from fme.transcript import get_transcript
+            click.echo("    transcribing…", nl=False)
+            transcript = get_transcript(v.url, groq_key) or ""
+            click.echo(" done" if transcript else " skipped")
+
+        from fme.extract import extract
+        from fme.rules import resolve
+
+        cfg = _load_config(config)
+        result = extract(
+            description=v.description or "",
+            track=v.track or "",
+            artists=v.artists or [],
+            uploader=v.uploader or "",
+            transcript=transcript,
+        )
+        queries = resolve(result, cfg)
+
+        if queries:
+            for q in queries:
+                click.echo(f"    → {q.kind}: {q.artist!r} — {q.title!r}")
+        else:
+            click.echo(f"    → {result.video_type}")
+
+        # Show transcript evidence quotes
+        for item in result.items:
+            for ev in item.evidence:
+                if ev.source == "transcript":
+                    click.echo(f"    voiceover: {ev.quote!r}")
 
     if dry_run:
         return
