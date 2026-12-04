@@ -152,6 +152,48 @@ def test_playlist_track_ids_paginated():
 
 
 # ---------------------------------------------------------------------------
+# search_tracks — returns list with name + artist for fuzzy scoring
+# ---------------------------------------------------------------------------
+
+def test_search_tracks_returns_list_with_name_and_artist():
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[
+                _resp("GET", 200, {
+                    "tracks": {
+                        "items": [
+                            {"id": "t1", "name": "Fade Into You", "artists": [{"name": "Mazzy Star"}]},
+                            {"id": "t2", "name": "Fade Into You (Live)", "artists": [{"name": "Mazzy Star"}]},
+                        ]
+                    }
+                })
+            ],
+            post_responses=[],
+        ),
+    )
+    results = client.search_tracks("Fade Into You", "Mazzy Star")
+    assert len(results) == 2
+    assert results[0]["id"] == "t1"
+    assert results[0]["name"] == "Fade Into You"
+    assert results[0]["artist"] == "Mazzy Star"
+
+
+def test_search_tracks_returns_empty_on_no_results():
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[_resp("GET", 200, {"tracks": {"items": []}})],
+            post_responses=[],
+        ),
+    )
+    results = client.search_tracks("Ghost Song", "No One")
+    assert results == []
+
+
+# ---------------------------------------------------------------------------
 # SpotifyQuotaError
 # ---------------------------------------------------------------------------
 
