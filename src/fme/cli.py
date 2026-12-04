@@ -65,11 +65,16 @@ def sync(
         click.echo(f"\n  {v.id}  {v.url}")
 
         transcript = ""
+        onscreen_text = ""
         if groq_key:
             from fme.transcript import get_transcript
+            from fme.frames import get_onscreen_text
             click.echo("    transcribing…", nl=False)
             transcript = get_transcript(v.url, groq_key) or ""
             click.echo(" done" if transcript else " skipped")
+            click.echo("    reading frames…", nl=False)
+            onscreen_text = get_onscreen_text(v.url, groq_key) or ""
+            click.echo(" done" if onscreen_text else " skipped")
 
         from fme.extract import extract
         from fme.rules import resolve
@@ -81,6 +86,7 @@ def sync(
             artists=v.artists or [],
             uploader=v.uploader or "",
             transcript=transcript,
+            onscreen_text=onscreen_text,
         )
         queries = resolve(result, cfg)
 
@@ -90,11 +96,13 @@ def sync(
         else:
             click.echo(f"    → {result.video_type}")
 
-        # Show transcript evidence quotes
+        # Show evidence quotes
         for item in result.items:
             for ev in item.evidence:
                 if ev.source == "transcript":
                     click.echo(f"    voiceover: {ev.quote!r}")
+                elif ev.source == "onscreen":
+                    click.echo(f"    on-screen: {ev.quote!r}")
 
     if dry_run:
         return
