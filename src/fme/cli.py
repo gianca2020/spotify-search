@@ -103,3 +103,71 @@ def spotify_check(playlist: str) -> None:
             )
     except SpotifyQuotaError as e:
         raise click.ClickException(str(e)) from e
+
+
+@main.command()
+@click.option("--fixture", default="tests/fixtures/collection_labeled.csv", show_default=True)
+@click.option("--config", default=_DEFAULT_CONFIG, show_default=True)
+@click.option("--min-score", type=float, default=0.75, show_default=True,
+              help="Minimum fuzzy score (title+artist avg) to count as a match.")
+def eval(fixture: str, config: str, min_score: float) -> None:
+    """Score extraction accuracy against the labeled fixture (no Spotify writes)."""
+    import csv
+
+    from fme.extract import extract
+    from fme.match import fuzzy_score
+    from fme.rules import resolve
+
+    cfg = _load_config(config)
+
+    with open(fixture, newline="", encoding="utf-8") as f:
+        rows = [r for r in csv.DictReader(f) if r.get("confidence") == "high"]
+
+    if not rows:
+        raise click.ClickException(f"No high-confidence rows found in {fixture}.")
+
+    matched = 0
+    misses = []
+
+    for row in rows:
+        artists = [a for a in row["artists"].split("|") if a]
+        result = extract(
+            description=row["description"],
+            track=row["track"],
+            artists=artists,
+            uploader=row["uploader"],
+        )
+        queries = resolve(result, cfg)
+
+        expected_title = row["expected_title"]
+        expected_artist = row["expected_artist"]
+
+        best = 0.0
+        best_found = ""
+        for q in queries:
+            score = (fuzzy_score(q.title, expected_title) + fuzzy_score(q.artist, expected_artist)) / 2
+            if score > best:
+                best = score
+                best_found = f"{q.artist} - {q.title}"
+
+        if best >= min_score:
+            matched += 1
+        else:
+            misses.append({
+                "id": row["video_id"],
+                "expected": f"{expected_artist} - {expected_title}",
+                "got": best_found or "(nothing)",
+                "score": round(best, 2),
+            })
+
+    total = len(rows)
+    pct = matched / total * 100
+    click.echo(f"Result: {matched}/{total} ({pct:.0f}%)")
+
+    if misses:
+        click.echo("\nMisses:")
+        for m in misses:
+            click.echo(f"  {m['id'][:12]}  expected={m['expected']!r}  got={m['got']!r}  score={m['score']}")
+
+    if pct < 90:
+        raise click.ClickException(f"Below 90% threshold ({pct:.0f}%)")

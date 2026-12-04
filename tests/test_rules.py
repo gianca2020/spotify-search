@@ -1,0 +1,76 @@
+"""Unit tests for rules / resolve logic."""
+from fme.extract import EvidenceItem, ExtractionItem, ExtractionResult
+from fme.rules import TrackQuery, resolve
+
+_BASE_CONFIG = {
+    "rules": {
+        "album": "top_n",
+        "album_n": 2,
+        "artist": "top_track",
+        "cover": "original",
+        "not_music_rec": "skip",
+    }
+}
+
+
+def _result(*items: ExtractionItem, video_type: str = "song_feature") -> ExtractionResult:
+    return ExtractionResult(video_type=video_type, items=list(items))
+
+
+def _item(kind="song", artist="A", title="T", is_cover=False, original_artist=None, confidence=0.9):
+    return ExtractionItem(
+        kind=kind,
+        artist=artist,
+        title=title,
+        is_cover=is_cover,
+        original_artist=original_artist,
+        evidence=[EvidenceItem(source="caption", quote="some quote")],
+        confidence=confidence,
+    )
+
+
+# ---------------------------------------------------------------------------
+
+def test_resolve_song_passthrough():
+    result = _result(_item(kind="song", artist="Mazzy Star", title="Fade Into You"))
+    queries = resolve(result, _BASE_CONFIG)
+    assert len(queries) == 1
+    assert queries[0].title == "Fade Into You"
+    assert queries[0].artist == "Mazzy Star"
+    assert queries[0].kind == "song"
+
+
+def test_resolve_cover_uses_original_artist():
+    result = _result(_item(kind="song", artist="Some Cover Artist", title="The Rat", is_cover=True, original_artist="The Walkmen"))
+    queries = resolve(result, _BASE_CONFIG)
+    assert len(queries) == 1
+    assert queries[0].artist == "The Walkmen"
+
+
+def test_resolve_not_music_rec_skipped():
+    result = _result(video_type="not_music_rec")
+    queries = resolve(result, _BASE_CONFIG)
+    assert queries == []
+
+
+def test_resolve_low_confidence_items_dropped():
+    result = _result(
+        _item(kind="song", confidence=0.9),
+        _item(kind="song", confidence=0.1),
+    )
+    queries = resolve(result, _BASE_CONFIG)
+    assert len(queries) == 1
+
+
+def test_resolve_album_kind_passes_through():
+    result = _result(_item(kind="album", artist="Radiohead", title="In Rainbows"))
+    queries = resolve(result, _BASE_CONFIG)
+    assert len(queries) == 1
+    assert queries[0].kind == "album"
+
+
+def test_resolve_artist_kind_passes_through():
+    result = _result(_item(kind="artist", artist="Radiohead", title=""))
+    queries = resolve(result, _BASE_CONFIG)
+    assert len(queries) == 1
+    assert queries[0].kind == "artist"
