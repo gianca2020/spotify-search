@@ -1,0 +1,159 @@
+"""LLM-based extraction of music recommendations from TikTok video evidence."""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from typing import Any, Callable
+
+from pydantic import BaseModel, field_validator
+
+_CREATOR_AUDIO_PHRASES = (
+    "original sound",
+    "origineel geluid",
+    "オリジナル楽曲",
+    "son original",
+    "sonido original",
+    "suono originale",
+    "son original",
+)
+
+_EXTRACTION_PROMPT = """\
+You are extracting music recommendations from a TikTok video.
+
+Caption: {description}
+Attached track: {track}
+Attached artists: {artists}
+
+Extract ONLY what the creator is explicitly recommending. Ignore the attached \
+track unless it is the only evidence (caption gives nothing).
+
+Reply with ONLY valid JSON (no markdown) in this exact shape:
+{{
+  "video_type": "song_feature|song_list|album_rec|artist_rec|not_music_rec|unknown",
+  "items": [
+    {{
+      "kind": "song|album|artist",
+      "artist": "...",
+      "title": "...",
+      "is_cover": false,
+      "original_artist": null,
+      "evidence": [{{"source": "caption|transcript|onscreen|track", "quote": "..."}}],
+      "confidence": 0.9
+    }}
+  ]
+}}
+
+If no music recommendation, return: {{"video_type": "not_music_rec", "items": []}}
+"""
+
+
+class EvidenceItem(BaseModel):
+    source: str
+    quote: str
+
+
+class ExtractionItem(BaseModel):
+    kind: str
+    artist: str
+    title: str
+    is_cover: bool = False
+    original_artist: str | None = None
+    evidence: list[EvidenceItem] = []
+    confidence: float = 0.0
+
+    @field_validator("evidence", mode="before")
+    @classmethod
+    def _coerce_evidence(cls, v: Any) -> Any:
+        return v or []
+
+
+class ExtractionResult(BaseModel):
+    video_type: str
+    items: list[ExtractionItem] = []
+
+    @field_validator("items", mode="before")
+    @classmethod
+    def _coerce_items(cls, v: Any) -> Any:
+        return v or []
+
+
+def is_creator_audio(track: str, uploader: str) -> bool:
+    """Return True if the track is the creator's own audio (not a real song)."""
+    if not track:
+        return True
+    t = track.lower().strip()
+    for phrase in _CREATOR_AUDIO_PHRASES:
+        if phrase in t:
+            return True
+    # "track name - uploader_username" pattern
+    if uploader and uploader.lower() in t:
+        return True
+    return False
+
+
+def parse_llm_response(text: str) -> ExtractionResult:
+    """Parse LLM output into an ExtractionResult, tolerating code fences."""
+    # Strip ```json ... ``` or ``` ... ``` fences
+    text = text.strip()
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if m:
+        text = m.group(1).strip()
+    try:
+        data = json.loads(text)
+        return ExtractionResult.model_validate(data)
+    except Exception:
+        return ExtractionResult(video_type="unknown", items=[])
+
+
+def _claude_subprocess(prompt: str) -> str:
+    result = subprocess.run(
+        ["claude", "-p", prompt],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return result.stdout
+
+
+def extract(
+    description: str,
+    track: str,
+    artists: list[str],
+    uploader: str = "",
+    *,
+    llm_fn: Callable[[str], str] | None = None,
+    min_confidence: float = 0.3,
+) -> ExtractionResult:
+    """Extract music recommendations from caption and track metadata."""
+    if llm_fn is None:
+        llm_fn = _claude_subprocess
+
+    prompt = _EXTRACTION_PROMPT.format(
+        description=description or "(empty)",
+        track=track or "(none)",
+        artists=", ".join(artists) if artists else "(none)",
+    )
+    raw = llm_fn(prompt)
+    result = parse_llm_response(raw)
+
+    # Drop low-confidence items (keep those with no evidence only if confidence is reasonable)
+    result.items = [i for i in result.items if i.confidence >= min_confidence and i.evidence]
+
+    # Fallback: if LLM found nothing AND the track is a real song → treat as "song I liked"
+    if not result.items and track and not is_creator_audio(track, uploader):
+        artists_str = artists[0] if artists else ""
+        result = ExtractionResult(
+            video_type="song_feature",
+            items=[
+                ExtractionItem(
+                    kind="song",
+                    artist=artists_str,
+                    title=track,
+                    evidence=[EvidenceItem(source="track", quote=track)],
+                    confidence=0.6,
+                )
+            ],
+        )
+
+    return result
