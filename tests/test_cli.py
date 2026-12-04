@@ -71,3 +71,10 @@ def test_sync_dry_run_zero_new_videos():
 
     assert result.exit_code == 0
     assert "0 new" in result.output
+
+
+def test_sync_redo_raises_usage_error():
+    runner = CliRunner()
+    result = runner.invoke(main, ["sync", "--redo", "vid001"])
+    assert result.exit_code != 0
+    assert "not implemented" in result.output.lower()

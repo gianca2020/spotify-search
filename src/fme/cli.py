@@ -36,6 +36,9 @@ def sync(
     config: str,
 ) -> None:
     """Process new videos and add songs to the Spotify playlist."""
+    if redo:
+        raise click.UsageError("--redo is not implemented yet")
+
     cfg = _load_config(config)
     collection_url: str = cfg["tiktok"]["collection_url"]
 
@@ -43,14 +46,15 @@ def sync(
 
     if only:
         videos = [v for v in videos if v.id == only]
-    if limit:
-        videos = videos[:limit]
 
     import os
     os.makedirs("data", exist_ok=True)
     db = Database(_DB_PATH)
     unseen_ids = db.unseen_videos([v.id for v in videos])
     unseen = [v for v in videos if v.id in set(unseen_ids)]
+
+    if limit:
+        unseen = unseen[:limit]
 
     click.echo(f"{len(unseen)} new video(s) found.")
     for v in unseen:

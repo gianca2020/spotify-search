@@ -27,30 +27,22 @@ def fetch_collection(
     ``ydl_class`` replaces ``yt_dlp.YoutubeDL`` for testing. When omitted,
     the real yt-dlp is imported at call time so the module loads without it.
     """
+    opts: dict[str, Any] = {
+        "extract_flat": "in_playlist",
+        "quiet": True,
+        "no_warnings": True,
+    }
+
     if ydl_class is None:
         import yt_dlp  # type: ignore[import-untyped]
 
         try:
-            from yt_dlp.utils import ImpersonateTarget  # type: ignore[import-untyped]
-            impersonate = ImpersonateTarget("chrome")
+            from yt_dlp.networking.impersonate import ImpersonateTarget  # type: ignore[import-untyped]
+            opts["impersonate"] = ImpersonateTarget("chrome")
         except ImportError:
-            impersonate = None
-
-        opts: dict[str, Any] = {
-            "extract_flat": "in_playlist",
-            "quiet": True,
-            "no_warnings": True,
-        }
-        if impersonate is not None:
-            opts["impersonate"] = impersonate
+            pass
 
         ydl_class = yt_dlp.YoutubeDL
-
-    else:
-        opts = {
-            "extract_flat": "in_playlist",
-            "quiet": True,
-        }
 
     with ydl_class(opts) as ydl:
         info = ydl.extract_info(url, download=False)

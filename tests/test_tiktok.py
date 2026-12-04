@@ -79,6 +79,14 @@ def test_fetch_collection_uses_extract_flat_and_impersonate():
     opts = seen_opts[0]
     assert opts.get("extract_flat") == "in_playlist"
     assert opts.get("quiet") is True
+    assert opts.get("no_warnings") is True
+
+
+def test_impersonate_target_import_path():
+    """ImpersonateTarget must come from yt_dlp.networking.impersonate, not yt_dlp.utils."""
+    from yt_dlp.networking.impersonate import ImpersonateTarget  # type: ignore[import-untyped]
+    target = ImpersonateTarget("chrome")
+    assert target is not None
 
 
 def test_fetch_collection_handles_missing_optional_fields():

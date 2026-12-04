@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS videos (
     id          TEXT PRIMARY KEY,
     url         TEXT NOT NULL,
     first_seen  TEXT NOT NULL,
-    status      TEXT NOT NULL DEFAULT 'done',
+    status      TEXT NOT NULL DEFAULT 'pending',
     error       TEXT
 );
 
@@ -52,7 +52,7 @@ class Database:
         seen = {row[0] for row in cur.fetchall()}
         return [i for i in ids if i not in seen]
 
-    def mark_seen(self, video: VideoMeta, status: str = "done") -> None:
+    def mark_seen(self, video: VideoMeta, status: str = "pending") -> None:
         """Insert a video record (ignore if already present)."""
         self._conn.execute(
             "INSERT OR IGNORE INTO videos (id, url, first_seen, status) VALUES (?, ?, ?, ?)",
