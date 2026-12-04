@@ -22,11 +22,12 @@ _EXTRACTION_PROMPT = """\
 You are extracting music recommendations from a TikTok video.
 
 Caption: {description}
-Attached track: {track}
+{transcript_section}Attached track: {track}
 Attached artists: {artists}
 
 Extract ONLY what the creator is explicitly recommending. Ignore the attached \
-track unless it is the only evidence (caption gives nothing).
+track unless it is the only evidence (caption and voiceover give nothing).
+When you quote from the transcript, use source "transcript".
 
 Reply with ONLY valid JSON (no markdown) in this exact shape:
 {{
@@ -121,16 +122,19 @@ def extract(
     track: str,
     artists: list[str],
     uploader: str = "",
+    transcript: str = "",
     *,
     llm_fn: Callable[[str], str] | None = None,
     min_confidence: float = 0.3,
 ) -> ExtractionResult:
-    """Extract music recommendations from caption and track metadata."""
+    """Extract music recommendations from caption, transcript, and track metadata."""
     if llm_fn is None:
         llm_fn = _claude_subprocess
 
+    transcript_section = f"Transcript/voiceover: {transcript}\n" if transcript else ""
     prompt = _EXTRACTION_PROMPT.format(
         description=description or "(empty)",
+        transcript_section=transcript_section,
         track=track or "(none)",
         artists=", ".join(artists) if artists else "(none)",
     )
