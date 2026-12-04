@@ -13,6 +13,7 @@ dependencies = [
     "pydantic>=2",
     "tomli>=2",
     "click",
+    "httpx",
 ]
 
 [project.scripts]

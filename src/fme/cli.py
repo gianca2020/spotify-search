@@ -1,4 +1,22 @@
+import os
+
 import click
+
+from fme.db import Database
+from fme.tiktok import fetch_collection
+
+_DB_PATH = "data/fme.db"
+_DEFAULT_CONFIG = "config.toml"
+
+
+def _load_config(path: str) -> dict:
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        import tomli as tomllib  # type: ignore[no-redef]
+
+    with open(path, "rb") as f:
+        return tomllib.load(f)
 
 
 @click.group()
@@ -7,10 +25,81 @@ def main() -> None:
 
 
 @main.command()
-@click.option("--dry-run", is_flag=True, help="Fetch and show new videos without writing to DB or Spotify.")
+@click.option("--dry-run", is_flag=True, help="Show new videos without writing to DB or Spotify.")
 @click.option("--limit", type=int, default=None, help="Process at most N videos.")
 @click.option("--only", default=None, help="Process only the given video ID.")
 @click.option("--redo", default=None, help="Re-process the given video ID.")
-def sync(dry_run: bool, limit: int | None, only: str | None, redo: str | None) -> None:
+@click.option("--config", default=_DEFAULT_CONFIG, show_default=True)
+def sync(
+    dry_run: bool,
+    limit: int | None,
+    only: str | None,
+    redo: str | None,
+    config: str,
+) -> None:
     """Process new videos and add songs to the Spotify playlist."""
-    click.echo("sync: not yet implemented")
+    if redo:
+        raise click.UsageError("--redo is not implemented yet")
+
+    cfg = _load_config(config)
+    collection_url: str = cfg["tiktok"]["collection_url"]
+
+    videos = fetch_collection(collection_url)
+
+    if only:
+        videos = [v for v in videos if v.id == only]
+
+    os.makedirs("data", exist_ok=True)
+    db = Database(_DB_PATH)
+    unseen_ids = db.unseen_videos([v.id for v in videos])
+    unseen = [v for v in videos if v.id in set(unseen_ids)]
+
+    if limit:
+        unseen = unseen[:limit]
+
+    click.echo(f"{len(unseen)} new video(s) found.")
+    for v in unseen:
+        click.echo(f"  {v.id}  {v.url}")
+
+    if dry_run:
+        return
+
+    for v in unseen:
+        db.mark_seen(v)
+
+
+@main.command("spotify-check")
+@click.option("--playlist", default="fme test", show_default=True, help="Name of the test playlist.")
+def spotify_check(playlist: str) -> None:
+    """Verify Spotify auth and add Mazzy Star 'Fade Into You' to a test playlist."""
+    from fme.spotify import SpotifyClient, SpotifyQuotaError
+
+    client_id = os.environ.get("SPOTIFY_CLIENT_ID", "")
+    if not client_id:
+        raise click.ClickException(
+            "SPOTIFY_CLIENT_ID is not set. Add it to your .env file."
+        )
+
+    click.echo("Connecting to Spotify…")
+    try:
+        client = SpotifyClient.from_auth(client_id)
+
+        click.echo(f"Getting or creating playlist '{playlist}'…")
+        playlist_id = client.get_or_create_playlist(playlist, public=False)
+
+        existing = client.playlist_track_ids(playlist_id)
+
+        track_id = client.search_track("Fade Into You", "Mazzy Star")
+        if not track_id:
+            raise click.ClickException("Could not find 'Fade Into You' by Mazzy Star on Spotify.")
+
+        if track_id in existing:
+            click.echo("'Fade Into You' by Mazzy Star is already in the playlist — nothing added.")
+        else:
+            client.add_tracks(playlist_id, [track_id])
+            click.echo(
+                f"Added 'Fade Into You' by Mazzy Star to playlist '{playlist}'.\n"
+                f"https://open.spotify.com/playlist/{playlist_id}"
+            )
+    except SpotifyQuotaError as e:
+        raise click.ClickException(str(e)) from e
