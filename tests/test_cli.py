@@ -1,5 +1,5 @@
 """Tests for the sync CLI command using Click's test runner and in-memory fakes."""
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 
 import pytest
 from click.testing import CliRunner
@@ -53,12 +53,56 @@ def test_sync_without_dry_run_writes_to_db():
     runner = CliRunner()
     videos = _make_videos(2)
 
+    mock_spotify = MagicMock()
+    mock_spotify.get_or_create_playlist.return_value = "pl_id"
+    mock_spotify.playlist_track_ids.return_value = set()
+    mock_spotify.search_tracks.return_value = []
+
     with patch("fme.cli.fetch_collection", return_value=videos), \
-         patch("fme.cli.Database") as MockDB:
+         patch("fme.cli.Database") as MockDB, \
+         patch("fme.cli.SpotifyClient") as MockSpotify, \
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id"}):
         MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
+        MockSpotify.from_auth.return_value = mock_spotify
         runner.invoke(main, ["sync"])
 
     assert MockDB.return_value.mark_seen.call_count == 2
+
+
+def test_sync_without_dry_run_writes_report():
+    runner = CliRunner()
+    videos = _make_videos(1)
+
+    mock_spotify = MagicMock()
+    mock_spotify.get_or_create_playlist.return_value = "pl_id"
+    mock_spotify.playlist_track_ids.return_value = set()
+    mock_spotify.search_tracks.return_value = []
+
+    with patch("fme.cli.fetch_collection", return_value=videos), \
+         patch("fme.cli.Database") as MockDB, \
+         patch("fme.cli.SpotifyClient") as MockSpotify, \
+         patch("fme.cli.write_report") as mock_write_report, \
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id"}):
+        MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
+        MockSpotify.from_auth.return_value = mock_spotify
+        result = runner.invoke(main, ["sync"])
+
+    assert result.exit_code == 0, result.output
+    mock_write_report.assert_called_once()
+
+
+def test_sync_without_client_id_raises_error():
+    runner = CliRunner()
+    videos = _make_videos(1)
+
+    with patch("fme.cli.fetch_collection", return_value=videos), \
+         patch("fme.cli.Database") as MockDB, \
+         patch.dict("os.environ", {}, clear=True):
+        MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
+        result = runner.invoke(main, ["sync"])
+
+    assert result.exit_code != 0
+    assert "SPOTIFY_CLIENT_ID" in result.output
 
 
 def test_sync_dry_run_zero_new_videos():

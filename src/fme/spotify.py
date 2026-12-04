@@ -213,10 +213,22 @@ class SpotifyClient:
 
     def search_track(self, title: str, artist: str) -> str | None:
         """Return the first matching Spotify track ID, or None."""
+        results = self.search_tracks(title, artist)
+        return results[0]["id"] if results else None
+
+    def search_tracks(self, title: str, artist: str) -> list[dict]:
+        """Return up to 10 matching tracks as [{id, name, artist}, ...] for fuzzy scoring."""
         q = f'track:"{title}" artist:"{artist}"'
         data = self._get("/search", params={"q": q, "type": "track", "limit": 10})
         items = data.get("tracks", {}).get("items", [])
-        return items[0]["id"] if items else None
+        return [
+            {
+                "id": item["id"],
+                "name": item.get("name", ""),
+                "artist": item["artists"][0]["name"] if item.get("artists") else "",
+            }
+            for item in items
+        ]
 
     def add_tracks(self, playlist_id: str, track_ids: list[str]) -> None:
         """Add tracks to the playlist (Spotify max 100 per call)."""

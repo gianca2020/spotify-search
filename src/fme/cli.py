@@ -1,9 +1,13 @@
 import os
+from datetime import date
+from pathlib import Path
 
 import click
 
 from fme.db import Database
 from fme.tiktok import fetch_collection
+from fme.spotify import SpotifyClient, SpotifyQuotaError
+from fme.report import VideoReport, TrackAdded, TrackReview, write_report
 
 _DB_PATH = "data/fme.db"
 _DEFAULT_CONFIG = "config.toml"
@@ -59,11 +63,35 @@ def sync(
 
     click.echo(f"{len(unseen)} new video(s) found.")
 
+    # --- Spotify setup (non-dry-run only) ---
+    spotify_client = None
+    playlist_id = None
+    existing_track_ids: set[str] = set()
+
+    if not dry_run:
+        client_id = os.environ.get("SPOTIFY_CLIENT_ID", "")
+        if not client_id:
+            raise click.ClickException(
+                "SPOTIFY_CLIENT_ID is not set. Add it to your .env file."
+            )
+        try:
+            spotify_client = SpotifyClient.from_auth(client_id)
+            playlist_name: str = cfg["spotify"]["playlist_name"]
+            public: bool = cfg["spotify"].get("public", False)
+            playlist_id = spotify_client.get_or_create_playlist(playlist_name, public)
+            existing_track_ids = spotify_client.playlist_track_ids(playlist_id)
+        except SpotifyQuotaError as e:
+            raise click.ClickException(str(e)) from e
+
     groq_key = os.environ.get("GROQ_API_KEY", "")
+    min_match_score: float = cfg.get("review", {}).get("min_match_score", 0.85)
+
+    video_reports: list[VideoReport] = []
 
     for v in unseen:
         click.echo(f"\n  {v.id}  {v.url}")
 
+        # --- Evidence gathering ---
         transcript = ""
         onscreen_text = ""
         if groq_key:
@@ -76,10 +104,10 @@ def sync(
             onscreen_text = get_onscreen_text(v.url, groq_key) or ""
             click.echo(" done" if onscreen_text else " skipped")
 
+        # --- Extraction + resolution ---
         from fme.extract import extract
         from fme.rules import resolve
 
-        cfg = _load_config(config)
         result = extract(
             description=v.description or "",
             track=v.track or "",
@@ -96,7 +124,6 @@ def sync(
         else:
             click.echo(f"    → {result.video_type}")
 
-        # Show evidence quotes
         for item in result.items:
             for ev in item.evidence:
                 if ev.source == "transcript":
@@ -104,19 +131,72 @@ def sync(
                 elif ev.source == "onscreen":
                     click.echo(f"    on-screen: {ev.quote!r}")
 
-    if dry_run:
-        return
+        if dry_run:
+            continue
 
-    for v in unseen:
+        # --- DB insert + Spotify matching ---
         db.mark_seen(v)
+
+        from fme.match import find_match
+
+        tracks_added: list[TrackAdded] = []
+        review_items: list[TrackReview] = []
+        matched_ids: list[str] = []
+
+        best_ev = next(
+            (ev for item in result.items for ev in item.evidence if ev.source != "track"),
+            None,
+        )
+
+        for query in queries:
+            matched_id = find_match(spotify_client, query, min_score=min_match_score)
+            if matched_id and matched_id not in existing_track_ids:
+                existing_track_ids.add(matched_id)
+                matched_ids.append(matched_id)
+                tracks_added.append(TrackAdded(
+                    title=query.title,
+                    artist=query.artist,
+                    kind=query.kind,
+                    evidence_source=best_ev.source if best_ev else "track",
+                    evidence_quote=best_ev.quote if best_ev else query.title,
+                ))
+            elif not matched_id:
+                review_items.append(TrackReview(
+                    title=query.title,
+                    artist=query.artist,
+                    kind=query.kind,
+                    reason="no_match",
+                ))
+
+        if matched_ids:
+            spotify_client.add_tracks(playlist_id, matched_ids)
+            click.echo(f"    added {len(matched_ids)} track(s) to Spotify")
+
+        # Persist to DB
+        db.save_findings(v.id, result.items)
+        db.save_added(v.id, matched_ids)
+        status = "review" if review_items and not tracks_added else "done"
+        db.update_status(v.id, status)
+
+        video_reports.append(VideoReport(
+            video_id=v.id,
+            url=v.url,
+            status=status,
+            added=tracks_added,
+            review=review_items,
+        ))
+
+    if not dry_run and video_reports:
+        os.makedirs("reports", exist_ok=True)
+        report_path = Path(f"reports/{date.today().isoformat()}.md")
+        write_report(video_reports, report_path)
+        click.echo(f"\nReport written to {report_path}")
 
 
 @main.command("spotify-check")
 @click.option("--playlist", default="fme test", show_default=True, help="Name of the test playlist.")
 def spotify_check(playlist: str) -> None:
     """Verify Spotify auth and add Mazzy Star 'Fade Into You' to a test playlist."""
-    from fme.spotify import SpotifyClient, SpotifyQuotaError
-
     client_id = os.environ.get("SPOTIFY_CLIENT_ID", "")
     if not client_id:
         raise click.ClickException(

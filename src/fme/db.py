@@ -60,6 +60,35 @@ class Database:
         )
         self._conn.commit()
 
+    def update_status(self, video_id: str, status: str, error: str | None = None) -> None:
+        """Update the status (and optional error) of an existing video record."""
+        self._conn.execute(
+            "UPDATE videos SET status = ?, error = ? WHERE id = ?",
+            (status, error, video_id),
+        )
+        self._conn.commit()
+
+    def save_findings(self, video_id: str, items: list) -> None:
+        """Persist ExtractionItem instances to the findings table."""
+        for item in items:
+            source = item.evidence[0].source if item.evidence else "unknown"
+            quote = item.evidence[0].quote if item.evidence else ""
+            self._conn.execute(
+                "INSERT INTO findings (video_id, kind, artist, title, source, quote, confidence) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (video_id, item.kind, item.artist, item.title, source, quote, item.confidence),
+            )
+        self._conn.commit()
+
+    def save_added(self, video_id: str, track_ids: list[str]) -> None:
+        """Record Spotify track IDs that were added to the playlist."""
+        for tid in track_ids:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO added (spotify_track_id, video_id, added_at) VALUES (?, ?, ?)",
+                (tid, video_id, _now()),
+            )
+        self._conn.commit()
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()

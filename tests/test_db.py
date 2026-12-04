@@ -52,6 +52,54 @@ def test_mark_seen_is_idempotent():
     assert db.unseen_videos(["abc"]) == []
 
 
+def test_update_status_changes_video_status():
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    db.update_status("abc", "done")
+    cur = db._conn.execute("SELECT status FROM videos WHERE id = ?", ("abc",))
+    assert cur.fetchone()[0] == "done"
+
+
+def test_update_status_stores_error():
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    db.update_status("abc", "error", error="something went wrong")
+    cur = db._conn.execute("SELECT status, error FROM videos WHERE id = ?", ("abc",))
+    row = cur.fetchone()
+    assert row[0] == "error"
+    assert row[1] == "something went wrong"
+
+
+def test_save_findings_inserts_rows():
+    from fme.extract import ExtractionItem, EvidenceItem
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    items = [
+        ExtractionItem(
+            kind="song", artist="Mazzy Star", title="Fade Into You",
+            evidence=[EvidenceItem(source="caption", quote="fade into you")],
+            confidence=0.95,
+        )
+    ]
+    db.save_findings("abc", items)
+    cur = db._conn.execute("SELECT title, artist FROM findings WHERE video_id = ?", ("abc",))
+    row = cur.fetchone()
+    assert row == ("Fade Into You", "Mazzy Star")
+
+
+def test_save_added_inserts_rows():
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    db.save_added("abc", ["track_001", "track_002"])
+    cur = db._conn.execute("SELECT spotify_track_id FROM added WHERE video_id = ? ORDER BY spotify_track_id", ("abc",))
+    rows = [r[0] for r in cur.fetchall()]
+    assert rows == ["track_001", "track_002"]
+
+
 def test_tables_created_on_init():
     db = Database(":memory:")
     cur = db._conn.execute(

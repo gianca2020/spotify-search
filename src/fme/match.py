@@ -32,11 +32,15 @@ def find_match(
     query: TrackQuery,
     min_score: float = 0.85,
 ) -> str | None:
-    """Search Spotify and return a track ID if the top result meets min_score."""
-    track_id = client.search_track(query.title, query.artist)
-    if track_id is None:
+    """Search Spotify and return the best-scoring track ID, or None if below min_score."""
+    results = client.search_tracks(query.title, query.artist)
+    if not results:
         return None
-    # SpotifyClient.search_track already returns the best match; trust it.
-    # min_score is enforced by the caller when doing fme eval comparison,
-    # but for simple song queries we accept whatever Spotify returns.
-    return track_id
+    best_id = None
+    best_score = 0.0
+    for r in results:
+        score = (fuzzy_score(r["name"], query.title) + fuzzy_score(r["artist"], query.artist)) / 2
+        if score > best_score:
+            best_score = score
+            best_id = r["id"]
+    return best_id if best_score >= min_score else None
