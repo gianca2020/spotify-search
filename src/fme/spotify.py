@@ -15,6 +15,10 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
+class SpotifyQuotaError(Exception):
+    """Raised when Spotify returns QUOTA_EXCEEDED (common on new apps for ~24 h)."""
+
+
 _AUTH_URL = "https://accounts.spotify.com/authorize"
 _TOKEN_URL = "https://accounts.spotify.com/api/token"
 _API_BASE = "https://api.spotify.com/v1"
@@ -151,14 +155,27 @@ class SpotifyClient:
         token = auth.token()
         return cls(client_id=client_id, access_token=token, token_cache_path=cache_path)
 
+    def _raise_for_status(self, resp: httpx.Response) -> None:
+        if resp.status_code == 429:
+            try:
+                reason = resp.json().get("error", {}).get("reason", "")
+            except Exception:
+                reason = ""
+            if reason == "QUOTA_EXCEEDED":
+                raise SpotifyQuotaError(
+                    "Spotify quota exceeded — if this is a new app, wait 24 h and retry, "
+                    "or request Extended Quota Mode in the Spotify Developer Dashboard."
+                )
+        resp.raise_for_status()
+
     def _get(self, url: str, **kwargs: Any) -> dict[str, Any]:
         resp = self._http.get(url, **kwargs)
-        resp.raise_for_status()
+        self._raise_for_status(resp)
         return resp.json()
 
     def _post(self, url: str, **kwargs: Any) -> dict[str, Any]:
         resp = self._http.post(url, **kwargs)
-        resp.raise_for_status()
+        self._raise_for_status(resp)
         return resp.json()
 
     def get_or_create_playlist(self, name: str, public: bool = False) -> str:

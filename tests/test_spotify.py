@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
-from fme.spotify import SpotifyClient
+from fme.spotify import SpotifyClient, SpotifyQuotaError
 
 
 def _make_client(responses: list[httpx.Response]) -> SpotifyClient:
@@ -149,6 +149,25 @@ def test_playlist_track_ids_paginated():
     )
     ids = client.playlist_track_ids("pl123")
     assert ids == {"t1", "t2", "t3"}
+
+
+# ---------------------------------------------------------------------------
+# SpotifyQuotaError
+# ---------------------------------------------------------------------------
+
+def test_quota_exceeded_raises_friendly_error():
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[
+                _resp("GET", 429, {"error": {"status": 429, "reason": "QUOTA_EXCEEDED"}}),
+            ],
+            post_responses=[],
+        ),
+    )
+    with pytest.raises(SpotifyQuotaError, match="24 h"):
+        client.search_track("Fade Into You", "Mazzy Star")
 
 
 # ---------------------------------------------------------------------------

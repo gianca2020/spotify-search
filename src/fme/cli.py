@@ -72,7 +72,7 @@ def sync(
 @click.option("--playlist", default="fme test", show_default=True, help="Name of the test playlist.")
 def spotify_check(playlist: str) -> None:
     """Verify Spotify auth and add Mazzy Star 'Fade Into You' to a test playlist."""
-    from fme.spotify import SpotifyClient
+    from fme.spotify import SpotifyClient, SpotifyQuotaError
 
     client_id = os.environ.get("SPOTIFY_CLIENT_ID", "")
     if not client_id:
@@ -81,22 +81,25 @@ def spotify_check(playlist: str) -> None:
         )
 
     click.echo("Connecting to Spotify…")
-    client = SpotifyClient.from_auth(client_id)
+    try:
+        client = SpotifyClient.from_auth(client_id)
 
-    click.echo(f"Getting or creating playlist '{playlist}'…")
-    playlist_id = client.get_or_create_playlist(playlist, public=False)
+        click.echo(f"Getting or creating playlist '{playlist}'…")
+        playlist_id = client.get_or_create_playlist(playlist, public=False)
 
-    existing = client.playlist_track_ids(playlist_id)
+        existing = client.playlist_track_ids(playlist_id)
 
-    track_id = client.search_track("Fade Into You", "Mazzy Star")
-    if not track_id:
-        raise click.ClickException("Could not find 'Fade Into You' by Mazzy Star on Spotify.")
+        track_id = client.search_track("Fade Into You", "Mazzy Star")
+        if not track_id:
+            raise click.ClickException("Could not find 'Fade Into You' by Mazzy Star on Spotify.")
 
-    if track_id in existing:
-        click.echo("'Fade Into You' by Mazzy Star is already in the playlist — nothing added.")
-    else:
-        client.add_tracks(playlist_id, [track_id])
-        click.echo(
-            f"Added 'Fade Into You' by Mazzy Star to playlist '{playlist}'.\n"
-            f"https://open.spotify.com/playlist/{playlist_id}"
-        )
+        if track_id in existing:
+            click.echo("'Fade Into You' by Mazzy Star is already in the playlist — nothing added.")
+        else:
+            client.add_tracks(playlist_id, [track_id])
+            click.echo(
+                f"Added 'Fade Into You' by Mazzy Star to playlist '{playlist}'.\n"
+                f"https://open.spotify.com/playlist/{playlist_id}"
+            )
+    except SpotifyQuotaError as e:
+        raise click.ClickException(str(e)) from e
