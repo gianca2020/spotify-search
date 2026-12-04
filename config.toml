@@ -1,0 +1,20 @@
+[tiktok]
+collection_url = "https://www.tiktok.com/@giancarloforero2/collection/For-my-ears-7551179966172498710"
+
+[spotify]
+playlist_name = "for my ears"
+public = false
+
+[rules]
+album  = "top_n"      # top_n | full | review | skip
+album_n = 2
+artist = "top_track"  # top_track | review | skip
+cover  = "original"   # original | skip
+not_music_rec = "skip"  # skip | review
+
+[review]
+mode = "list"         # list = write unsure items to report | skip = drop silently
+min_match_score = 0.85
+
+[llm]
+model = "sonnet"

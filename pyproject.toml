@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fme"
+version = "0.1.0"
+description = "For My Ears: TikTok collection → Spotify playlist"
+requires-python = ">=3.11"
+dependencies = [
+    "yt-dlp",
+    "curl-cffi",
+    "pydantic>=2",
+    "tomli>=2",
+    "click",
+]
+
+[project.scripts]
+fme = "fme.cli:main"
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fme"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

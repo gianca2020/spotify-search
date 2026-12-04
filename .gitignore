@@ -1,4 +1,12 @@
 spike_output/
+spikes/spike_output/
+data/
+downloads/
+token_cache*
 __pycache__/
 *.pyc
 .env
+*.egg-info/
+dist/
+.venv/
+venv/
