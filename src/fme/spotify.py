@@ -241,17 +241,104 @@ class SpotifyClient:
         return results[0]["id"] if results else None
 
     def search_tracks(self, title: str, artist: str) -> list[dict]:
-        """Return up to 10 matching tracks as [{id, name, artist}, ...] for fuzzy scoring."""
-        q = f'track:"{title}" artist:"{artist}"'
-        data = self._get("/search", params={"q": q, "type": "track", "limit": 10})
-        items = data.get("tracks", {}).get("items", [])
+        """Return up to 20 matching tracks via tiered search, deduped, all artists included.
+
+        Tiers:
+          1. strict: track:"title" artist:"artist"
+          2. free text: "artist title"
+          3. title only (when artist is empty)
+        """
+        seen: set[str] = set()
+        results: list[dict] = []
+
+        def _fetch(q: str) -> list[dict]:
+            data = self._get("/search", params={"q": q, "type": "track", "limit": 10})
+            items = data.get("tracks", {}).get("items", [])
+            return [
+                {
+                    "id": item["id"],
+                    "name": item.get("name", ""),
+                    "artists": [a["name"] for a in item.get("artists", [])],
+                }
+                for item in items
+                if item.get("id")
+            ]
+
+        def _add(tracks: list[dict]) -> None:
+            for t in tracks:
+                if t["id"] not in seen and len(results) < 20:
+                    seen.add(t["id"])
+                    results.append(t)
+
+        if title:
+            if artist:
+                _add(_fetch(f'track:"{title}" artist:"{artist}"'))
+            _add(_fetch(f'"{artist}" "{title}"' if artist else f'"{title}"'))
+        if not artist and title:
+            _add(_fetch(title))
+
+        return results
+
+    def search_artist(self, name: str) -> list[dict]:
+        """Return up to 5 artists as [{id, name}, ...] matching the name."""
+        data = self._get("/search", params={"q": name, "type": "artist", "limit": 5})
+        return [
+            {"id": item["id"], "name": item.get("name", "")}
+            for item in data.get("artists", {}).get("items", [])
+            if item.get("id")
+        ]
+
+    def artist_top_tracks(self, artist_id: str, n: int = 5) -> list[dict]:
+        """Return up to n top tracks for the given artist ID.
+
+        Returns [] when the endpoint is not available (403 — common in dev-mode apps).
+        """
+        import httpx as _httpx
+        try:
+            data = self._get(f"/artists/{artist_id}/top-tracks")
+        except _httpx.HTTPStatusError as e:
+            if e.response.status_code == 403:
+                return []
+            raise
+        tracks = data.get("tracks", [])[:n]
+        return [
+            {
+                "id": t["id"],
+                "name": t.get("name", ""),
+                "artists": [a["name"] for a in t.get("artists", [])],
+            }
+            for t in tracks
+            if t.get("id")
+        ]
+
+    def search_album(self, title: str, artist: str) -> list[dict]:
+        """Return up to 5 albums as [{id, name, artist}, ...] matching title and artist."""
+        q = f'album:"{title}" artist:"{artist}"' if artist else f'album:"{title}"'
+        data = self._get("/search", params={"q": q, "type": "album", "limit": 5})
         return [
             {
                 "id": item["id"],
                 "name": item.get("name", ""),
                 "artist": item["artists"][0]["name"] if item.get("artists") else "",
             }
-            for item in items
+            for item in data.get("albums", {}).get("items", [])
+            if item.get("id")
+        ]
+
+    def album_tracks(self, album_id: str, n: int | None = None) -> list[dict]:
+        """Return tracks from an album, up to n (all if None), as [{id, name, artists}, ...]."""
+        data = self._get(f"/albums/{album_id}/tracks", params={"limit": 50})
+        items = data.get("items", [])
+        if n is not None:
+            items = items[:n]
+        return [
+            {
+                "id": t["id"],
+                "name": t.get("name", ""),
+                "artists": [a["name"] for a in t.get("artists", [])],
+            }
+            for t in items
+            if t.get("id")
         ]
 
     def add_tracks(

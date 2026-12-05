@@ -1,7 +1,7 @@
 """Resolve extracted items to concrete track queries according to config rules."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fme.extract import ExtractionResult
 
@@ -15,6 +15,8 @@ class TrackQuery:
     kind: str  # song | album | artist
     is_cover: bool = False
     original_artist: str | None = None
+    n: int | None = None          # top-N tracks for album/artist queries
+    for_review: bool = False      # skip matching; send directly to review report
 
 
 def resolve(result: ExtractionResult, config: dict) -> list[TrackQuery]:
@@ -22,6 +24,9 @@ def resolve(result: ExtractionResult, config: dict) -> list[TrackQuery]:
     rules = config.get("rules", {})
     not_music_rule = rules.get("not_music_rec", "skip")
     cover_rule = rules.get("cover", "original")
+    album_rule = rules.get("album", "skip")
+    album_n: int = rules.get("album_n", 2)
+    artist_rule = rules.get("artist", "skip")
 
     if result.video_type == "not_music_rec":
         if not_music_rule == "skip":
@@ -37,7 +42,36 @@ def resolve(result: ExtractionResult, config: dict) -> list[TrackQuery]:
         artist = item.artist
         title = item.title
 
-        # Cover handling
+        if item.kind == "album":
+            if album_rule == "skip":
+                continue
+            n = album_n if album_rule == "top_n" else None
+            queries.append(
+                TrackQuery(
+                    title=title,
+                    artist=artist,
+                    kind="album",
+                    n=n,
+                    for_review=(album_rule == "review"),
+                )
+            )
+            continue
+
+        if item.kind == "artist":
+            if artist_rule == "skip":
+                continue
+            queries.append(
+                TrackQuery(
+                    title=title,
+                    artist=artist,
+                    kind="artist",
+                    n=1 if artist_rule == "top_track" else None,
+                    for_review=(artist_rule == "review"),
+                )
+            )
+            continue
+
+        # Cover handling for songs
         if item.is_cover and cover_rule == "original" and item.original_artist:
             artist = item.original_artist
 

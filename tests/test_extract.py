@@ -1,9 +1,14 @@
 """Unit tests for extraction logic — no LLM calls, no network."""
+import subprocess
+from unittest.mock import MagicMock, patch
+
 import pytest
 
 from fme.extract import (
+    ExtractionError,
     ExtractionItem,
     ExtractionResult,
+    _claude_subprocess,
     extract,
     is_creator_audio,
     parse_llm_response,
@@ -52,10 +57,9 @@ def test_parse_llm_response_bare_json():
     assert result.video_type == "not_music_rec"
     assert result.items == []
 
-def test_parse_llm_response_invalid_returns_unknown():
-    result = parse_llm_response("not json at all")
-    assert result.video_type == "unknown"
-    assert result.items == []
+def test_parse_llm_response_invalid_raises_extraction_error():
+    with pytest.raises(ExtractionError):
+        parse_llm_response("not json at all")
 
 
 # ---------------------------------------------------------------------------
@@ -118,3 +122,54 @@ def test_extract_track_ignored_when_llm_found_something():
     )
     # LLM found something → track is NOT used as fallback
     assert all(item.title != "Fade Into You" for item in result.items)
+
+
+# ---------------------------------------------------------------------------
+# ExtractionError — hardened subprocess and bad JSON
+# ---------------------------------------------------------------------------
+
+def test_claude_subprocess_timeout_raises_extraction_error():
+    with patch("fme.extract.subprocess.run", side_effect=subprocess.TimeoutExpired("claude", 60)):
+        with pytest.raises(ExtractionError):
+            _claude_subprocess("prompt")
+
+
+def test_claude_subprocess_nonzero_exit_raises_extraction_error():
+    mock_result = MagicMock()
+    mock_result.returncode = 1
+    mock_result.stderr = "some error"
+    with patch("fme.extract.subprocess.run", return_value=mock_result):
+        with pytest.raises(ExtractionError):
+            _claude_subprocess("prompt")
+
+
+def test_extract_bad_json_raises_extraction_error():
+    with pytest.raises(ExtractionError):
+        extract(
+            description="test",
+            track="track",
+            artists=[],
+            llm_fn=lambda p: "this is not json",
+        )
+
+
+def test_extract_model_is_passed_to_subprocess():
+    """The --model flag reaches the subprocess args; prompt goes via stdin."""
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        m = MagicMock()
+        m.returncode = 0
+        m.stdout = '{"video_type": "not_music_rec", "items": []}'
+        return m
+
+    with patch("fme.extract.subprocess.run", fake_run):
+        extract(description="x", track="", artists=[], model="claude-haiku-4-5-20251001")
+
+    assert "--model" in captured["args"]
+    assert "claude-haiku-4-5-20251001" in captured["args"]
+    # prompt must arrive via stdin, not as a positional argv element
+    assert captured["kwargs"].get("input") is not None
+    assert not any(a.startswith("{") for a in captured["args"])

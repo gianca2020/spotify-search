@@ -1,10 +1,15 @@
 import os
+import tempfile
 from datetime import date
 from pathlib import Path
 
 import click
+from dotenv import load_dotenv
 
 from fme.db import Database
+from fme.evidence import GroqProvider, GeminiVideoProvider, download_video
+from fme.extract import extract
+from fme.rules import resolve
 from fme.tiktok import fetch_collection
 from fme.spotify import SpotifyClient, SpotifyQuotaError
 from fme.report import VideoReport, TrackAdded, TrackReview, write_report
@@ -26,6 +31,7 @@ def _load_config(path: str) -> dict:
 @click.group()
 def main() -> None:
     """For My Ears: TikTok collection → Spotify playlist."""
+    load_dotenv()
 
 
 @main.command()
@@ -33,20 +39,21 @@ def main() -> None:
 @click.option("--limit", type=int, default=None, help="Process at most N videos.")
 @click.option("--only", default=None, help="Process only the given video ID.")
 @click.option("--redo", default=None, help="Re-process the given video ID.")
+@click.option("--refetch", is_flag=True, help="Re-download evidence even if cached.")
 @click.option("--config", default=_DEFAULT_CONFIG, show_default=True)
 def sync(
     dry_run: bool,
     limit: int | None,
     only: str | None,
     redo: str | None,
+    refetch: bool,
     config: str,
 ) -> None:
     """Process new videos and add songs to the Spotify playlist."""
-    if redo:
-        raise click.UsageError("--redo is not implemented yet")
-
     cfg = _load_config(config)
     collection_url: str = cfg["tiktok"]["collection_url"]
+    llm_model: str = cfg.get("llm", {}).get("model", "sonnet")
+    timeout_s: int = cfg.get("llm", {}).get("timeout_s", 60)
 
     videos = fetch_collection(collection_url)
 
@@ -55,6 +62,11 @@ def sync(
 
     os.makedirs("data", exist_ok=True)
     db = Database(_DB_PATH)
+
+    if redo:
+        db.reset_video(redo)
+        videos = [v for v in videos if v.id == redo]
+
     unseen_ids = db.unseen_videos([v.id for v in videos])
     unseen = [v for v in videos if v.id in set(unseen_ids)]
 
@@ -66,6 +78,7 @@ def sync(
     # --- Spotify setup (non-dry-run only) ---
     spotify_client = None
     playlist_id = None
+    playlist_is_new = False
     existing_track_ids: set[str] = set()
 
     if not dry_run:
@@ -83,109 +96,171 @@ def sync(
         except SpotifyQuotaError as e:
             raise click.ClickException(str(e)) from e
 
-    groq_key = os.environ.get("GROQ_API_KEY", "")
+    provider_name: str = cfg.get("evidence", {}).get("provider", "groq")
+    max_frames: int = cfg.get("evidence", {}).get("max_frames", 5)
     min_match_score: float = cfg.get("review", {}).get("min_match_score", 0.85)
+    review_floor: float = cfg.get("review", {}).get("review_floor", 0.70)
+
+    # Build the evidence provider once (None when key is absent or provider=off)
+    evidence_provider = None
+    if provider_name == "groq":
+        groq_key = os.environ.get("GROQ_API_KEY", "")
+        if groq_key:
+            evidence_provider = GroqProvider(api_key=groq_key, max_frames=max_frames)
+    elif provider_name == "gemini":
+        gemini_key = os.environ.get("GEMINI_API_KEY", "")
+        if gemini_key:
+            evidence_provider = GeminiVideoProvider(api_key=gemini_key)
 
     video_reports: list[VideoReport] = []
 
     for v in unseen:
         click.echo(f"\n  {v.id}  {v.url}")
 
-        # --- Evidence gathering ---
-        transcript = ""
-        onscreen_text = ""
-        if groq_key:
-            from fme.transcript import get_transcript
-            from fme.frames import get_onscreen_text
-            click.echo("    transcribing…", nl=False)
-            transcript = get_transcript(v.url, groq_key) or ""
-            click.echo(" done" if transcript else " skipped")
-            click.echo("    reading frames…", nl=False)
-            onscreen_text = get_onscreen_text(v.url, groq_key) or ""
-            click.echo(" done" if onscreen_text else " skipped")
+        if not dry_run:
+            db.mark_seen(v)
 
-        # --- Extraction + resolution ---
-        from fme.extract import extract
-        from fme.rules import resolve
+        try:
+            # --- Evidence gathering ---
+            transcript = ""
+            onscreen_text = ""
+            if evidence_provider is not None:
+                cached_ev = None if dry_run else db.get_evidence(v.id)
+                if cached_ev is not None and not refetch:
+                    transcript = cached_ev.transcript
+                    onscreen_text = cached_ev.onscreen
+                    for err in cached_ev.errors:
+                        click.echo(f"    evidence cached error: {err}")
+                else:
+                    hints = " ".join(filter(None, [v.description, v.track] + (v.artists or [])))
+                    click.echo("    gathering evidence…", nl=False)
+                    with tempfile.TemporaryDirectory(prefix="fme-ev-") as tmp:
+                        video_path = download_video(v.url, Path(tmp))
+                        evidence = evidence_provider.gather(video_path, hints)
+                    transcript = evidence.transcript
+                    onscreen_text = evidence.onscreen
+                    click.echo(" done" if (transcript or onscreen_text) else " skipped")
+                    for err in evidence.errors:
+                        click.echo(f"    evidence error: {err}")
+                    if not dry_run:
+                        db.save_evidence(v.id, evidence)
 
-        result = extract(
-            description=v.description or "",
-            track=v.track or "",
-            artists=v.artists or [],
-            uploader=v.uploader or "",
-            transcript=transcript,
-            onscreen_text=onscreen_text,
-        )
-        queries = resolve(result, cfg)
+            # --- Extraction + resolution ---
+            result = extract(
+                description=v.description or "",
+                track=v.track or "",
+                artists=v.artists or [],
+                uploader=v.uploader or "",
+                transcript=transcript,
+                onscreen_text=onscreen_text,
+                model=llm_model,
+                timeout_s=timeout_s,
+            )
+            queries = resolve(result, cfg)
 
-        if queries:
-            for q in queries:
-                click.echo(f"    → {q.kind}: {q.artist!r} — {q.title!r}")
-        else:
-            click.echo(f"    → {result.video_type}")
+            if queries:
+                for q in queries:
+                    click.echo(f"    → {q.kind}: {q.artist!r} — {q.title!r}")
+            else:
+                click.echo(f"    → {result.video_type}")
 
-        for item in result.items:
-            for ev in item.evidence:
-                if ev.source == "transcript":
-                    click.echo(f"    voiceover: {ev.quote!r}")
-                elif ev.source == "onscreen":
-                    click.echo(f"    on-screen: {ev.quote!r}")
+            for item in result.items:
+                for ev in item.evidence:
+                    if ev.source == "transcript":
+                        click.echo(f"    voiceover: {ev.quote!r}")
+                    elif ev.source == "onscreen":
+                        click.echo(f"    on-screen: {ev.quote!r}")
 
-        if dry_run:
-            continue
+            if dry_run:
+                continue
 
-        # --- DB insert + Spotify matching ---
-        db.mark_seen(v)
+            # --- Spotify matching ---
+            from fme.match import find_match
 
-        from fme.match import find_match
+            tracks_added: list[TrackAdded] = []
+            review_items: list[TrackReview] = []
+            matched_ids: list[str] = []
 
-        tracks_added: list[TrackAdded] = []
-        review_items: list[TrackReview] = []
-        matched_ids: list[str] = []
+            best_ev = next(
+                (ev for item in result.items for ev in item.evidence if ev.source != "track"),
+                None,
+            )
 
-        best_ev = next(
-            (ev for item in result.items for ev in item.evidence if ev.source != "track"),
-            None,
-        )
+            for query in queries:
+                if query.for_review:
+                    review_items.append(TrackReview(
+                        title=query.title,
+                        artist=query.artist,
+                        kind=query.kind,
+                        reason="rule_review",
+                    ))
+                    continue
 
-        for query in queries:
-            matched_id = find_match(spotify_client, query, min_score=min_match_score)
-            if matched_id and matched_id not in existing_track_ids:
-                existing_track_ids.add(matched_id)
-                matched_ids.append(matched_id)
-                tracks_added.append(TrackAdded(
-                    title=query.title,
-                    artist=query.artist,
-                    kind=query.kind,
-                    evidence_source=best_ev.source if best_ev else "track",
-                    evidence_quote=best_ev.quote if best_ev else query.title,
-                ))
-            elif not matched_id:
-                review_items.append(TrackReview(
-                    title=query.title,
-                    artist=query.artist,
-                    kind=query.kind,
-                    reason="no_match",
-                ))
+                result = find_match(spotify_client, query, review_floor=review_floor)
+                if result is not None and result.score >= min_match_score:
+                    if result.track_id not in existing_track_ids:
+                        existing_track_ids.add(result.track_id)
+                        matched_ids.append(result.track_id)
+                        tracks_added.append(TrackAdded(
+                            title=query.title,
+                            artist=query.artist,
+                            kind=query.kind,
+                            evidence_source=best_ev.source if best_ev else "track",
+                            evidence_quote=best_ev.quote if best_ev else query.title,
+                        ))
+                elif result is not None:
+                    review_items.append(TrackReview(
+                        title=query.title,
+                        artist=query.artist,
+                        kind=query.kind,
+                        reason="low_confidence",
+                        candidate_name=result.candidate_name,
+                        candidate_artist=result.candidate_artist,
+                    ))
+                else:
+                    review_items.append(TrackReview(
+                        title=query.title,
+                        artist=query.artist,
+                        kind=query.kind,
+                        reason="no_match",
+                    ))
 
-        if matched_ids:
-            spotify_client.add_tracks(playlist_id, matched_ids, playlist_is_new=playlist_is_new)
-            playlist_is_new = False  # playlist has content after first add
-            click.echo(f"    added {len(matched_ids)} track(s) to Spotify")
+            if matched_ids:
+                spotify_client.add_tracks(playlist_id, matched_ids, playlist_is_new=playlist_is_new)
+                playlist_is_new = False
+                click.echo(f"    added {len(matched_ids)} track(s) to Spotify")
 
-        # Persist to DB
-        db.save_findings(v.id, result.items)
-        db.save_added(v.id, matched_ids)
-        status = "review" if review_items and not tracks_added else "done"
-        db.update_status(v.id, status)
+            # Persist findings
+            db.save_findings(v.id, result.items)
+            db.save_added(v.id, matched_ids)
 
-        video_reports.append(VideoReport(
-            video_id=v.id,
-            url=v.url,
-            status=status,
-            added=tracks_added,
-            review=review_items,
-        ))
+            # Status rules (F10 fix)
+            if result.video_type == "not_music_rec":
+                status = "skipped"
+                status_reason: str | None = None
+            elif not queries:
+                status = "review"
+                status_reason = "nothing_extracted"
+            elif tracks_added:
+                status = "done"
+                status_reason = None
+            else:
+                status = "review"
+                status_reason = None
+            db.update_status(v.id, status, status_reason)
+
+            video_reports.append(VideoReport(
+                video_id=v.id,
+                url=v.url,
+                status=status,
+                added=tracks_added,
+                review=review_items,
+            ))
+
+        except Exception as e:
+            click.echo(f"    error: {e}")
+            if not dry_run:
+                db.update_status(v.id, "error", str(e))
 
     if not dry_run and video_reports:
         os.makedirs("reports", exist_ok=True)
@@ -229,20 +304,61 @@ def spotify_check(playlist: str) -> None:
         raise click.ClickException(str(e)) from e
 
 
+@main.command("spotify-top-tracks-check")
+@click.option("--artist", "artist_name", default="Mazzy Star", show_default=True,
+              help="Artist to look up.")
+@click.option("--n", default=5, show_default=True, help="Number of top tracks to fetch.")
+def spotify_top_tracks_check(artist_name: str, n: int) -> None:
+    """Verify that artist_top_tracks works for this app in Spotify's development mode."""
+    client_id = os.environ.get("SPOTIFY_CLIENT_ID", "")
+    if not client_id:
+        raise click.ClickException(
+            "SPOTIFY_CLIENT_ID is not set. Add it to your .env file."
+        )
+    try:
+        client = SpotifyClient.from_auth(client_id)
+
+        click.echo(f"Searching for artist '{artist_name}'…")
+        artists = client.search_artist(artist_name)
+        if not artists:
+            raise click.ClickException(f"No artist found for '{artist_name}'.")
+
+        artist = artists[0]
+        click.echo(f"Found: {artist['name']} (id={artist['id']})")
+
+        click.echo(f"Fetching top {n} tracks…")
+        tracks = client.artist_top_tracks(artist["id"], n=n)
+        if not tracks:
+            click.echo(
+                "⚠  artist_top_tracks returned no tracks (likely 403 in dev mode).\n"
+                "   Auto-adding artist queries will be skipped until the app leaves dev mode.\n"
+                "   Artist items will be routed to the review report instead."
+            )
+        else:
+            click.echo(f"\nTop {len(tracks)} track(s) for {artist['name']}:")
+            for t in tracks:
+                click.echo(f"  {t['name']}  ({', '.join(t['artists'])})")
+
+    except SpotifyQuotaError as e:
+        raise click.ClickException(str(e)) from e
+
+
 @main.command()
 @click.option("--fixture", default="tests/fixtures/collection_labeled.csv", show_default=True)
 @click.option("--config", default=_DEFAULT_CONFIG, show_default=True)
 @click.option("--min-score", type=float, default=0.75, show_default=True,
               help="Minimum fuzzy score (title+artist avg) to count as a match.")
-def eval(fixture: str, config: str, min_score: float) -> None:
+@click.option("--with-evidence", "use_evidence", is_flag=True,
+              help="Load cached transcript+onscreen from DB for each fixture row.")
+def eval(fixture: str, config: str, min_score: float, use_evidence: bool) -> None:
     """Score extraction accuracy against the labeled fixture (no Spotify writes)."""
     import csv
 
-    from fme.extract import extract
     from fme.match import fuzzy_score
-    from fme.rules import resolve
 
     cfg = _load_config(config)
+    llm_model: str = cfg.get("llm", {}).get("model", "sonnet")
+    timeout_s: int = cfg.get("llm", {}).get("timeout_s", 60)
 
     with open(fixture, newline="", encoding="utf-8") as f:
         rows = [r for r in csv.DictReader(f) if r.get("confidence") == "high"]
@@ -250,16 +366,30 @@ def eval(fixture: str, config: str, min_score: float) -> None:
     if not rows:
         raise click.ClickException(f"No high-confidence rows found in {fixture}.")
 
+    db = Database(_DB_PATH) if use_evidence else None
+
     matched = 0
     misses = []
 
     for row in rows:
+        transcript = ""
+        onscreen_text = ""
+        if db is not None:
+            cached_ev = db.get_evidence(row["video_id"])
+            if cached_ev is not None:
+                transcript = cached_ev.transcript or ""
+                onscreen_text = cached_ev.onscreen or ""
+
         artists = [a for a in row["artists"].split("|") if a]
         result = extract(
             description=row["description"],
             track=row["track"],
             artists=artists,
             uploader=row["uploader"],
+            transcript=transcript,
+            onscreen_text=onscreen_text,
+            model=llm_model,
+            timeout_s=timeout_s,
         )
         queries = resolve(result, cfg)
 

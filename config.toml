@@ -15,6 +15,12 @@ not_music_rec = "skip"  # skip | review
 [review]
 mode = "list"         # list = write unsure items to report | skip = drop silently
 min_match_score = 0.85
+review_floor = 0.70
+
+[evidence]
+provider = "groq"    # groq | gemini | off
+max_frames = 3
 
 [llm]
 model = "sonnet"
+timeout_s = 120

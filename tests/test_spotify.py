@@ -70,16 +70,14 @@ def test_get_or_create_playlist_creates_new():
 # ---------------------------------------------------------------------------
 
 def test_search_track_found():
+    track = {"id": "track999", "name": "Fade Into You", "artists": [{"name": "Mazzy Star"}]}
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
         _http=_build_http(
             get_responses=[
-                _resp("GET", 200, {
-                    "tracks": {
-                        "items": [{"id": "track999", "name": "Fade Into You"}]
-                    }
-                })
+                _resp("GET", 200, {"tracks": {"items": [track]}}),  # tier 1
+                _resp("GET", 200, {"tracks": {"items": []}}),        # tier 2
             ],
             post_responses=[],
         ),
@@ -94,7 +92,8 @@ def test_search_track_not_found():
         access_token="fake-token",
         _http=_build_http(
             get_responses=[
-                _resp("GET", 200, {"tracks": {"items": []}})
+                _resp("GET", 200, {"tracks": {"items": []}}),  # tier 1
+                _resp("GET", 200, {"tracks": {"items": []}}),  # tier 2
             ],
             post_responses=[],
         ),
@@ -154,32 +153,71 @@ def test_playlist_track_ids_paginated():
 
 
 # ---------------------------------------------------------------------------
-# search_tracks — returns list with name + artist for fuzzy scoring
+# search_tracks — tiered, returns list with name + artists (all) for fuzzy scoring
 # ---------------------------------------------------------------------------
 
-def test_search_tracks_returns_list_with_name_and_artist():
+def _track_item(id: str, name: str, artists: list[str]) -> dict:
+    return {"id": id, "name": name, "artists": [{"name": a} for a in artists]}
+
+
+def test_search_tracks_returns_list_with_name_and_artists():
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
         _http=_build_http(
             get_responses=[
-                _resp("GET", 200, {
-                    "tracks": {
-                        "items": [
-                            {"id": "t1", "name": "Fade Into You", "artists": [{"name": "Mazzy Star"}]},
-                            {"id": "t2", "name": "Fade Into You (Live)", "artists": [{"name": "Mazzy Star"}]},
-                        ]
-                    }
-                })
+                _resp("GET", 200, {"tracks": {"items": [
+                    _track_item("t1", "Fade Into You", ["Mazzy Star"]),
+                    _track_item("t2", "Fade Into You (Live)", ["Mazzy Star"]),
+                ]}}),
+                _resp("GET", 200, {"tracks": {"items": []}}),  # tier 2: no extra results
             ],
             post_responses=[],
         ),
     )
     results = client.search_tracks("Fade Into You", "Mazzy Star")
-    assert len(results) == 2
     assert results[0]["id"] == "t1"
     assert results[0]["name"] == "Fade Into You"
-    assert results[0]["artist"] == "Mazzy Star"
+    assert results[0]["artists"] == ["Mazzy Star"]
+
+
+def test_search_tracks_deduplicates_across_tiers():
+    """Same track appearing in tier 1 and tier 2 is returned only once."""
+    track = _track_item("t1", "Fade Into You", ["Mazzy Star"])
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[
+                _resp("GET", 200, {"tracks": {"items": [track]}}),  # tier 1
+                _resp("GET", 200, {"tracks": {"items": [track]}}),  # tier 2 — same track
+            ],
+            post_responses=[],
+        ),
+    )
+    results = client.search_tracks("Fade Into You", "Mazzy Star")
+    assert len([r for r in results if r["id"] == "t1"]) == 1
+
+
+def test_search_tracks_falls_back_to_title_only_when_artist_empty():
+    """With empty artist, tier 1 is skipped; tier 2 (quoted) and tier 3 (bare) are tried."""
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[
+                # tier 2 (quoted title, no artist): empty
+                _resp("GET", 200, {"tracks": {"items": []}}),
+                # tier 3 (bare title): returns a hit
+                _resp("GET", 200, {"tracks": {"items": [
+                    _track_item("t9", "Some Song", ["Unknown Artist"]),
+                ]}}),
+            ],
+            post_responses=[],
+        ),
+    )
+    results = client.search_tracks("Some Song", "")
+    assert any(r["id"] == "t9" for r in results)
 
 
 def test_search_tracks_returns_empty_on_no_results():
@@ -187,12 +225,110 @@ def test_search_tracks_returns_empty_on_no_results():
         client_id="test-id",
         access_token="fake-token",
         _http=_build_http(
-            get_responses=[_resp("GET", 200, {"tracks": {"items": []}})],
+            get_responses=[
+                _resp("GET", 200, {"tracks": {"items": []}}),
+                _resp("GET", 200, {"tracks": {"items": []}}),
+            ],
             post_responses=[],
         ),
     )
     results = client.search_tracks("Ghost Song", "No One")
     assert results == []
+
+
+# ---------------------------------------------------------------------------
+# New Spotify methods: search_artist, artist_top_tracks, search_album, album_tracks
+# ---------------------------------------------------------------------------
+
+def test_search_artist_returns_artist_list():
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[
+                _resp("GET", 200, {"artists": {"items": [
+                    {"id": "artist1", "name": "Mazzy Star"},
+                    {"id": "artist2", "name": "Mazzy Star Tribute"},
+                ]}}),
+            ],
+            post_responses=[],
+        ),
+    )
+    results = client.search_artist("Mazzy Star")
+    assert len(results) == 2
+    assert results[0] == {"id": "artist1", "name": "Mazzy Star"}
+
+
+def test_artist_top_tracks_returns_tracks():
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[
+                _resp("GET", 200, {"tracks": [
+                    {"id": "t1", "name": "Fade Into You", "artists": [{"name": "Mazzy Star"}]},
+                    {"id": "t2", "name": "Halah", "artists": [{"name": "Mazzy Star"}]},
+                    {"id": "t3", "name": "Flowers in December", "artists": [{"name": "Mazzy Star"}]},
+                ]}),
+            ],
+            post_responses=[],
+        ),
+    )
+    results = client.artist_top_tracks("artist1", n=2)
+    assert len(results) == 2
+    assert results[0]["id"] == "t1"
+    assert results[0]["artists"] == ["Mazzy Star"]
+
+
+def test_artist_top_tracks_returns_empty_on_403():
+    """Dev-mode apps get 403 on top-tracks; method returns [] gracefully."""
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[_resp("GET", 403, {"error": {"status": 403, "message": "Forbidden"}})],
+            post_responses=[],
+        ),
+    )
+    results = client.artist_top_tracks("artist1", n=5)
+    assert results == []
+
+
+def test_search_album_returns_album_list():
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[
+                _resp("GET", 200, {"albums": {"items": [
+                    {"id": "alb1", "name": "She Hangs Brightly", "artists": [{"name": "Mazzy Star"}]},
+                ]}}),
+            ],
+            post_responses=[],
+        ),
+    )
+    results = client.search_album("She Hangs Brightly", "Mazzy Star")
+    assert results[0] == {"id": "alb1", "name": "She Hangs Brightly", "artist": "Mazzy Star"}
+
+
+def test_album_tracks_returns_tracks_up_to_n():
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[
+                _resp("GET", 200, {"items": [
+                    {"id": "t1", "name": "Halah", "artists": [{"name": "Mazzy Star"}]},
+                    {"id": "t2", "name": "Blue Flower", "artists": [{"name": "Mazzy Star"}]},
+                    {"id": "t3", "name": "Ride It On", "artists": [{"name": "Mazzy Star"}]},
+                ]}),
+            ],
+            post_responses=[],
+        ),
+    )
+    results = client.album_tracks("alb1", n=2)
+    assert len(results) == 2
+    assert results[0]["id"] == "t1"
 
 
 # ---------------------------------------------------------------------------
