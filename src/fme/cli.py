@@ -196,11 +196,11 @@ def sync(
                     ))
                     continue
 
-                result = find_match(spotify_client, query, review_floor=review_floor)
-                if result is not None and result.score >= min_match_score:
-                    if result.track_id not in existing_track_ids:
-                        existing_track_ids.add(result.track_id)
-                        matched_ids.append(result.track_id)
+                match = find_match(spotify_client, query, review_floor=review_floor)
+                if match is not None and match.score >= min_match_score:
+                    if match.track_id not in existing_track_ids:
+                        existing_track_ids.add(match.track_id)
+                        matched_ids.append(match.track_id)
                         tracks_added.append(TrackAdded(
                             title=query.title,
                             artist=query.artist,
@@ -208,14 +208,14 @@ def sync(
                             evidence_source=best_ev.source if best_ev else "track",
                             evidence_quote=best_ev.quote if best_ev else query.title,
                         ))
-                elif result is not None:
+                elif match is not None:
                     review_items.append(TrackReview(
                         title=query.title,
                         artist=query.artist,
                         kind=query.kind,
                         reason="low_confidence",
-                        candidate_name=result.candidate_name,
-                        candidate_artist=result.candidate_artist,
+                        candidate_name=match.candidate_name,
+                        candidate_artist=match.candidate_artist,
                     ))
                 else:
                     review_items.append(TrackReview(
