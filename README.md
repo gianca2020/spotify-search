@@ -41,9 +41,10 @@ collection_url = "https://www.tiktok.com/@you/collection/..."
 [spotify]
 playlist_name = "for my ears"
 public = false
+market = "US"         # ISO 3166-1 alpha-2; controls track availability
 
 [rules]
-album  = "top_n"      # top_n | full | review | skip
+album  = "top_n"      # top_n (adds album_n tracks, ordered as on album) | full | review | skip
 album_n = 2
 artist = "top_track"  # top_track | review | skip
 cover  = "original"   # original | skip

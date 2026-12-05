@@ -4,6 +4,7 @@ collection_url = "https://www.tiktok.com/@giancarloforero2/collection/For-my-ear
 [spotify]
 playlist_name = "for my ears"
 public = false
+market = "US"           # ISO 3166-1 alpha-2 country code for track availability
 
 [rules]
 album  = "top_n"      # top_n | full | review | skip
