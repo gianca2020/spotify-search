@@ -1,5 +1,5 @@
 """Unit tests for fuzzy matching — no Spotify calls."""
-from fme.match import find_match, fuzzy_score, normalize, MatchResult
+from fme.match import find_match, fuzzy_score, normalize, MatchResult, name_score, find_collection_match, CollectionMatch
 from fme.rules import TrackQuery
 from unittest.mock import MagicMock
 
@@ -178,3 +178,170 @@ def test_find_match_artist_query_returns_none_without_searching():
     result = find_match(client, q)
     assert result is None
     client.search_tracks.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# name_score
+# ---------------------------------------------------------------------------
+
+def test_name_score_exact_match_is_1():
+    assert name_score("Mazzy Star", "Mazzy Star") == 1.0
+
+
+def test_name_score_beach_vs_beach_house_is_below_threshold():
+    """name_score must not false-positive on prefix matches."""
+    assert name_score("Beach", "Beach House") < 0.85
+
+
+def test_name_score_different_names_low():
+    assert name_score("Radiohead", "Mazzy Star") < 0.5
+
+
+# ---------------------------------------------------------------------------
+# find_collection_match
+# ---------------------------------------------------------------------------
+
+def _artist_query(artist="Mazzy Star", n=1):
+    return TrackQuery(title="", artist=artist, kind="artist", n=n)
+
+
+def _album_query(title="She Hangs Brightly", artist="Mazzy Star", n=2):
+    return TrackQuery(title=title, artist=artist, kind="album", n=n)
+
+
+def _fake_collection_client(
+    artist_results=None,
+    top_tracks=None,
+    fallback_tracks=None,
+    album_results=None,
+    album_track_results=None,
+):
+    client = MagicMock()
+    client.search_artist.return_value = artist_results or []
+    client.artist_top_tracks.return_value = top_tracks if top_tracks is not None else []
+    client.artist_tracks_via_search.return_value = fallback_tracks or []
+    client.search_album.return_value = album_results or []
+    client.album_tracks.return_value = album_track_results or []
+    return client
+
+
+def test_find_collection_match_for_review_returns_none():
+    """for_review=True must skip matching entirely."""
+    client = _fake_collection_client()
+    q = TrackQuery(title="Mazzy Star", artist="", kind="artist", for_review=True)
+    result = find_collection_match(client, q)
+    assert result is None
+    client.search_artist.assert_not_called()
+
+
+def test_find_collection_match_empty_artist_name_returns_none():
+    """Empty artist name on artist query must return None without calling the API."""
+    client = _fake_collection_client()
+    q = TrackQuery(title="", artist="", kind="artist", n=1)
+    result = find_collection_match(client, q)
+    assert result is None
+    client.search_artist.assert_not_called()
+
+
+def test_find_collection_match_artist_exact_match_returns_collection():
+    """Artist exact match returns CollectionMatch with the top track."""
+    client = _fake_collection_client(
+        artist_results=[{"id": "artist1", "name": "Mazzy Star"}],
+        top_tracks=[{"id": "t1", "name": "Fade Into You", "artists": ["Mazzy Star"]}],
+    )
+    result = find_collection_match(client, _artist_query("Mazzy Star", n=1))
+    assert isinstance(result, CollectionMatch)
+    assert result.score >= 0.85
+    assert len(result.tracks) == 1
+    assert result.tracks[0].track_id == "t1"
+
+
+def test_find_collection_match_beach_does_not_match_beach_house():
+    """'Beach' must not match 'Beach House' — score below min_match_score."""
+    client = _fake_collection_client(
+        artist_results=[{"id": "bh1", "name": "Beach House"}],
+        top_tracks=[{"id": "t1", "name": "Myth", "artists": ["Beach House"]}],
+    )
+    result = find_collection_match(client, _artist_query("Beach", n=1), min_match_score=0.85)
+    assert result is None or (result is not None and len(result.tracks) == 0)
+
+
+def test_find_collection_match_artist_uses_fallback_when_top_tracks_empty():
+    """When artist_top_tracks returns [], fall back to artist_tracks_via_search."""
+    client = _fake_collection_client(
+        artist_results=[{"id": "artist1", "name": "Mazzy Star"}],
+        top_tracks=[],
+        fallback_tracks=[{"id": "t2", "name": "Halah", "artist": "Mazzy Star"}],
+    )
+    result = find_collection_match(client, _artist_query("Mazzy Star", n=1))
+    assert result is not None
+    assert len(result.tracks) == 1
+    assert result.tracks[0].track_id == "t2"
+    client.artist_tracks_via_search.assert_called_once()
+
+
+def test_find_collection_match_below_review_floor_returns_none():
+    """Score below review_floor → None, no track API calls made."""
+    client = _fake_collection_client(
+        artist_results=[{"id": "bh1", "name": "Beach House"}],
+    )
+    # "xyz" vs "Beach House" will score very low
+    result = find_collection_match(
+        client,
+        _artist_query("xyz_artist_nomatch", n=1),
+        review_floor=0.70,
+    )
+    assert result is None
+    client.artist_top_tracks.assert_not_called()
+    client.artist_tracks_via_search.assert_not_called()
+
+
+def test_find_collection_match_low_confidence_returns_collection_with_empty_tracks():
+    """Score in [review_floor, min_match_score) → CollectionMatch with empty tracks."""
+    # We need a name that scores >= review_floor but < min_match_score.
+    # Use a known partial match and tune the floors.
+    client = _fake_collection_client(
+        artist_results=[{"id": "bh1", "name": "Beach House"}],
+    )
+    # "Beach" vs "Beach House": name_score is ~0.73; set review_floor=0.5, min_match=0.9
+    result = find_collection_match(
+        client,
+        _artist_query("Beach", n=1),
+        review_floor=0.50,
+        min_match_score=0.90,
+    )
+    assert result is not None
+    assert isinstance(result, CollectionMatch)
+    assert result.tracks == []
+    client.artist_top_tracks.assert_not_called()
+
+
+def test_find_collection_match_album_top_n_returns_n_tracks():
+    """Album query with top_n=2 returns CollectionMatch with 2 tracks."""
+    client = _fake_collection_client(
+        album_results=[{"id": "alb1", "name": "She Hangs Brightly", "artist": "Mazzy Star", "album_type": "album"}],
+        album_track_results=[
+            {"id": "t1", "name": "Halah", "artists": ["Mazzy Star"]},
+            {"id": "t2", "name": "Blue Flower", "artists": ["Mazzy Star"]},
+        ],
+    )
+    result = find_collection_match(client, _album_query("She Hangs Brightly", "Mazzy Star", n=2))
+    assert result is not None
+    assert len(result.tracks) == 2
+    assert result.tracks[0].track_id == "t1"
+
+
+def test_find_collection_match_album_without_artist_uses_strict_floor():
+    """Album query without artist string uses 0.92 floor to avoid false positives."""
+    client = _fake_collection_client(
+        album_results=[{"id": "alb1", "name": "Some Album", "artist": "X", "album_type": "album"}],
+        album_track_results=[{"id": "t1", "name": "Track", "artists": ["X"]}],
+    )
+    # "Completely Different" vs "Some Album" should not match at 0.92 floor
+    result = find_collection_match(
+        client,
+        TrackQuery(title="Completely Different", artist="", kind="album", n=2),
+        review_floor=0.70,
+        min_match_score=0.85,
+    )
+    assert result is None or (result is not None and len(result.tracks) == 0)
