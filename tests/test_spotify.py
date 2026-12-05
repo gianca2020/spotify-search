@@ -40,9 +40,9 @@ def test_get_or_create_playlist_finds_existing():
             post_responses=[],
         ),
     )
-    result = client.get_or_create_playlist("fme test", public=False)
-    assert result == "pl123"
-    # POST should NOT have been called
+    playlist_id, is_new = client.get_or_create_playlist("fme test", public=False)
+    assert playlist_id == "pl123"
+    assert is_new is False
     client._http.post.assert_not_called()
 
 
@@ -59,8 +59,9 @@ def test_get_or_create_playlist_creates_new():
             ],
         ),
     )
-    result = client.get_or_create_playlist("fme test", public=False)
-    assert result == "new_pl"
+    playlist_id, is_new = client.get_or_create_playlist("fme test", public=False)
+    assert playlist_id == "new_pl"
+    assert is_new is True
     client._http.post.assert_called_once()
 
 
@@ -135,10 +136,12 @@ def test_playlist_track_ids_paginated():
         _http=_build_http(
             get_responses=[
                 _resp("GET", 200, {
-                    "items": [{"track": {"id": "t1"}}, {"track": {"id": "t2"}}],
+                    # new field name
+                    "items": [{"item": {"id": "t1"}}, {"item": {"id": "t2"}}],
                     "next": "https://api.spotify.com/page2",
                 }),
                 _resp("GET", 200, {
+                    # old field name — fallback must still work
                     "items": [{"track": {"id": "t3"}}],
                     "next": None,
                 }),
@@ -212,16 +215,49 @@ def test_quota_exceeded_raises_friendly_error():
 
 
 # ---------------------------------------------------------------------------
-# Helper: builds a mock httpx.Client with ordered GET/POST side-effects
+# add_tracks — 405 fallback to PUT on newly-created empty playlist
+# ---------------------------------------------------------------------------
+
+def test_add_tracks_405_fallback_uses_put_on_new_playlist():
+    mock_http = _build_http(
+        get_responses=[],
+        post_responses=[
+            _resp("POST", 405, {"error": {"status": 405, "message": "Method Not Allowed"}}),
+        ],
+        put_responses=[
+            _resp("PUT", 200, {"snapshot_id": "snap_put"}),
+        ],
+    )
+    client = SpotifyClient(client_id="test-id", access_token="fake-token", _http=mock_http)
+    client.add_tracks("pl123", ["spotify:track:abc"], playlist_is_new=True)
+    mock_http.put.assert_called_once()
+
+
+def test_add_tracks_405_on_existing_playlist_raises():
+    mock_http = _build_http(
+        get_responses=[],
+        post_responses=[
+            _resp("POST", 405, {"error": {"status": 405, "message": "Method Not Allowed"}}),
+        ],
+    )
+    client = SpotifyClient(client_id="test-id", access_token="fake-token", _http=mock_http)
+    with pytest.raises(httpx.HTTPStatusError):
+        client.add_tracks("pl123", ["spotify:track:abc"], playlist_is_new=False)
+
+
+# ---------------------------------------------------------------------------
+# Helper: builds a mock httpx.Client with ordered GET/POST/PUT side-effects
 # ---------------------------------------------------------------------------
 
 def _build_http(
     get_responses: list[httpx.Response],
     post_responses: list[httpx.Response],
+    put_responses: list[httpx.Response] | None = None,
 ) -> MagicMock:
     mock = MagicMock(spec=httpx.Client)
     mock.get.side_effect = get_responses if get_responses else []
     mock.post.side_effect = post_responses if post_responses else []
+    mock.put.side_effect = put_responses if put_responses else []
     mock.__enter__ = lambda s: s
     mock.__exit__ = MagicMock(return_value=False)
     return mock

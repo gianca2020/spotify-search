@@ -54,7 +54,7 @@ def test_sync_without_dry_run_writes_to_db():
     videos = _make_videos(2)
 
     mock_spotify = MagicMock()
-    mock_spotify.get_or_create_playlist.return_value = "pl_id"
+    mock_spotify.get_or_create_playlist.return_value = ("pl_id", False)
     mock_spotify.playlist_track_ids.return_value = set()
     mock_spotify.search_tracks.return_value = []
 
@@ -74,7 +74,7 @@ def test_sync_without_dry_run_writes_report():
     videos = _make_videos(1)
 
     mock_spotify = MagicMock()
-    mock_spotify.get_or_create_playlist.return_value = "pl_id"
+    mock_spotify.get_or_create_playlist.return_value = ("pl_id", False)
     mock_spotify.playlist_track_ids.return_value = set()
     mock_spotify.search_tracks.return_value = []
 
