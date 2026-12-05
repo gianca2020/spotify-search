@@ -308,7 +308,9 @@ def test_search_album_returns_album_list():
         ),
     )
     results = client.search_album("She Hangs Brightly", "Mazzy Star")
-    assert results[0] == {"id": "alb1", "name": "She Hangs Brightly", "artist": "Mazzy Star"}
+    assert results[0]["id"] == "alb1"
+    assert results[0]["name"] == "She Hangs Brightly"
+    assert results[0]["artist"] == "Mazzy Star"
 
 
 def test_album_tracks_returns_tracks_up_to_n():
@@ -329,6 +331,102 @@ def test_album_tracks_returns_tracks_up_to_n():
     results = client.album_tracks("alb1", n=2)
     assert len(results) == 2
     assert results[0]["id"] == "t1"
+
+
+# ---------------------------------------------------------------------------
+# New Task 1 tests: market param, pagination, album_type, fallback search
+# ---------------------------------------------------------------------------
+
+def test_artist_top_tracks_sends_market_param():
+    """artist_top_tracks must include market in the query params."""
+    mock_http = _build_http(
+        get_responses=[
+            _resp("GET", 200, {"tracks": [
+                {"id": "t1", "name": "Fade Into You", "artists": [{"name": "Mazzy Star"}]},
+            ]}),
+        ],
+        post_responses=[],
+    )
+    client = SpotifyClient(client_id="test-id", access_token="fake-token", _http=mock_http)
+    client.artist_top_tracks("artist1", n=1, market="US")
+    call_params = mock_http.get.call_args.kwargs.get("params") or {}
+    assert call_params.get("market") == "US"
+
+
+def test_album_tracks_full_follows_pagination():
+    """album_tracks(n=None) must follow the 'next' link to retrieve all pages."""
+    mock_http = _build_http(
+        get_responses=[
+            _resp("GET", 200, {
+                "items": [
+                    {"id": "t1", "name": "Halah", "artists": [{"name": "Mazzy Star"}]},
+                ],
+                "next": "https://api.spotify.com/v1/albums/alb1/tracks?offset=1",
+            }),
+            _resp("GET", 200, {
+                "items": [
+                    {"id": "t2", "name": "Blue Flower", "artists": [{"name": "Mazzy Star"}]},
+                ],
+                "next": None,
+            }),
+        ],
+        post_responses=[],
+    )
+    client = SpotifyClient(client_id="test-id", access_token="fake-token", _http=mock_http)
+    results = client.album_tracks("alb1", n=None)
+    assert len(results) == 2
+    assert results[0]["id"] == "t1"
+    assert results[1]["id"] == "t2"
+
+
+def test_search_album_includes_album_type():
+    """search_album results must include an album_type field."""
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[
+                _resp("GET", 200, {"albums": {"items": [
+                    {
+                        "id": "alb1",
+                        "name": "She Hangs Brightly",
+                        "artists": [{"name": "Mazzy Star"}],
+                        "album_type": "album",
+                    },
+                ]}}),
+            ],
+            post_responses=[],
+        ),
+    )
+    results = client.search_album("She Hangs Brightly", "Mazzy Star")
+    assert "album_type" in results[0]
+    assert results[0]["album_type"] == "album"
+
+
+def test_artist_tracks_via_search_filters_by_artist_id():
+    """artist_tracks_via_search returns only tracks whose artist list includes the given artist_id."""
+    mock_http = _build_http(
+        get_responses=[
+            _resp("GET", 200, {"tracks": {"items": [
+                {
+                    "id": "t1",
+                    "name": "Fade Into You",
+                    "artists": [{"id": "artist1", "name": "Mazzy Star"}],
+                },
+                {
+                    "id": "t2",
+                    "name": "Some Other Song",
+                    "artists": [{"id": "other_artist", "name": "Someone Else"}],
+                },
+            ]}}),
+        ],
+        post_responses=[],
+    )
+    client = SpotifyClient(client_id="test-id", access_token="fake-token", _http=mock_http)
+    results = client.artist_tracks_via_search("artist1", "Mazzy Star", n=5, market="US")
+    assert len(results) == 1
+    assert results[0]["id"] == "t1"
+    assert results[0]["name"] == "Fade Into You"
 
 
 # ---------------------------------------------------------------------------
