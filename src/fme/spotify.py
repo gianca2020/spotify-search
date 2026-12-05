@@ -189,11 +189,9 @@ class SpotifyClient:
                     return item["id"]
             url = data.get("next")
 
-        # Not found — get user ID and create
-        me = self._get("/me")
-        user_id = me["id"]
+        # Not found — create via /me/playlists (avoids 403 on /users/{id}/playlists in dev mode)
         created = self._post(
-            f"/users/{user_id}/playlists",
+            "/me/playlists",
             json={"name": name, "public": public},
         )
         return created["id"]
@@ -203,7 +201,13 @@ class SpotifyClient:
         ids: set[str] = set()
         url: str | None = f"/playlists/{playlist_id}/tracks"
         while url:
-            data = self._get(url, params={"limit": 100, "fields": "items(track(id)),next"})
+            try:
+                data = self._get(url, params={"limit": 100, "fields": "items(track(id)),next"})
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code == 403:
+                    # Dev-mode apps may lack track-read access; treat playlist as empty
+                    break
+                raise
             for item in data.get("items", []):
                 track = item.get("track") or {}
                 if track.get("id"):
