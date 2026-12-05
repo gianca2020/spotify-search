@@ -62,15 +62,55 @@ def test_resolve_low_confidence_items_dropped():
     assert len(queries) == 1
 
 
-def test_resolve_album_kind_passes_through():
+def test_resolve_album_top_n_gives_n_from_config():
     result = _result(_item(kind="album", artist="Radiohead", title="In Rainbows"))
     queries = resolve(result, _BASE_CONFIG)
     assert len(queries) == 1
     assert queries[0].kind == "album"
+    assert queries[0].n == 2  # album_n from _BASE_CONFIG
 
 
-def test_resolve_artist_kind_passes_through():
+def test_resolve_artist_top_track_gives_n_1():
     result = _result(_item(kind="artist", artist="Radiohead", title=""))
     queries = resolve(result, _BASE_CONFIG)
     assert len(queries) == 1
     assert queries[0].kind == "artist"
+    assert queries[0].n == 1
+
+
+def test_resolve_album_skip_drops_query():
+    cfg = {**_BASE_CONFIG, "rules": {**_BASE_CONFIG["rules"], "album": "skip"}}
+    result = _result(_item(kind="album", artist="Radiohead", title="In Rainbows"))
+    queries = resolve(result, cfg)
+    assert queries == []
+
+
+def test_resolve_artist_skip_drops_query():
+    cfg = {**_BASE_CONFIG, "rules": {**_BASE_CONFIG["rules"], "artist": "skip"}}
+    result = _result(_item(kind="artist", artist="Radiohead", title=""))
+    queries = resolve(result, cfg)
+    assert queries == []
+
+
+def test_resolve_album_review_marks_for_review():
+    cfg = {**_BASE_CONFIG, "rules": {**_BASE_CONFIG["rules"], "album": "review"}}
+    result = _result(_item(kind="album", artist="Radiohead", title="In Rainbows"))
+    queries = resolve(result, cfg)
+    assert len(queries) == 1
+    assert queries[0].for_review is True
+
+
+def test_resolve_artist_review_marks_for_review():
+    cfg = {**_BASE_CONFIG, "rules": {**_BASE_CONFIG["rules"], "artist": "review"}}
+    result = _result(_item(kind="artist", artist="Radiohead", title=""))
+    queries = resolve(result, cfg)
+    assert len(queries) == 1
+    assert queries[0].for_review is True
+
+
+def test_resolve_album_full_gives_n_none():
+    cfg = {**_BASE_CONFIG, "rules": {**_BASE_CONFIG["rules"], "album": "full"}}
+    result = _result(_item(kind="album", artist="Radiohead", title="In Rainbows"))
+    queries = resolve(result, cfg)
+    assert len(queries) == 1
+    assert queries[0].n is None

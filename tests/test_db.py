@@ -23,22 +23,24 @@ def test_unseen_videos_returns_all_on_first_call():
     assert unseen == ids
 
 
-def test_unseen_videos_returns_empty_after_mark_seen():
+def test_unseen_videos_returns_empty_after_done():
     db = Database(":memory:")
     videos = [_make_video(f"vid{i:03d}") for i in range(3)]
     ids = [v.id for v in videos]
 
     for v in videos:
         db.mark_seen(v)
+        db.update_status(v.id, "done")
 
     unseen = db.unseen_videos(ids)
     assert unseen == []
 
 
-def test_unseen_videos_returns_only_new_ones():
+def test_unseen_videos_returns_only_new_and_pending():
     db = Database(":memory:")
     v1 = _make_video("vid001")
     db.mark_seen(v1)
+    db.update_status("vid001", "done")
 
     unseen = db.unseen_videos(["vid001", "vid002"])
     assert unseen == ["vid002"]
@@ -49,6 +51,8 @@ def test_mark_seen_is_idempotent():
     v = _make_video("abc")
     db.mark_seen(v)
     db.mark_seen(v)  # should not raise
+    # pending videos are retried; mark as done to confirm idempotence
+    db.update_status("abc", "done")
     assert db.unseen_videos(["abc"]) == []
 
 
@@ -106,4 +110,140 @@ def test_tables_created_on_init():
         "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
     )
     tables = {row[0] for row in cur.fetchall()}
-    assert {"videos", "findings", "added"}.issubset(tables)
+    assert {"videos", "findings", "added", "evidence"}.issubset(tables)
+
+
+# ---------------------------------------------------------------------------
+# M2: evidence cache round-trip
+# ---------------------------------------------------------------------------
+
+def test_evidence_round_trips():
+    from fme.evidence import Evidence
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+
+    ev = Evidence(transcript="hello", onscreen="world", provider="groq", errors=[])
+    db.save_evidence("abc", ev)
+
+    retrieved = db.get_evidence("abc")
+    assert retrieved is not None
+    assert retrieved.transcript == "hello"
+    assert retrieved.onscreen == "world"
+    assert retrieved.provider == "groq"
+    assert retrieved.errors == []
+
+
+def test_evidence_missing_returns_none():
+    db = Database(":memory:")
+    assert db.get_evidence("nonexistent") is None
+
+
+def test_evidence_errors_round_trip():
+    from fme.evidence import Evidence
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+
+    ev = Evidence(provider="groq", errors=["transcript: boom", "onscreen: crash"])
+    db.save_evidence("abc", ev)
+
+    retrieved = db.get_evidence("abc")
+    assert retrieved.errors == ["transcript: boom", "onscreen: crash"]
+
+
+def test_evidence_save_overwrites_on_refetch():
+    from fme.evidence import Evidence
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+
+    db.save_evidence("abc", Evidence(transcript="old", provider="groq"))
+    db.save_evidence("abc", Evidence(transcript="new", provider="groq"))
+
+    retrieved = db.get_evidence("abc")
+    assert retrieved.transcript == "new"
+
+
+# ---------------------------------------------------------------------------
+# F4 fixes: unseen_videos retries pending/error; reset_video
+# ---------------------------------------------------------------------------
+
+def test_unseen_videos_returns_error_video_for_retry():
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    db.update_status("abc", "error", error="something failed")
+    unseen = db.unseen_videos(["abc"])
+    assert "abc" in unseen
+
+
+def test_unseen_videos_returns_pending_video_for_retry():
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    # status is 'pending' by default after mark_seen
+    unseen = db.unseen_videos(["abc"])
+    assert "abc" in unseen
+
+
+def test_unseen_videos_excludes_done():
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    db.update_status("abc", "done")
+    unseen = db.unseen_videos(["abc"])
+    assert "abc" not in unseen
+
+
+def test_unseen_videos_excludes_review():
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    db.update_status("abc", "review")
+    unseen = db.unseen_videos(["abc"])
+    assert "abc" not in unseen
+
+
+def test_unseen_videos_excludes_skipped():
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    db.update_status("abc", "skipped")
+    unseen = db.unseen_videos(["abc"])
+    assert "abc" not in unseen
+
+
+def test_reset_video_sets_status_to_pending():
+    from fme.extract import ExtractionItem, EvidenceItem
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    db.update_status("abc", "review")
+    db.save_findings("abc", [
+        ExtractionItem(
+            kind="song", artist="A", title="B",
+            evidence=[EvidenceItem(source="caption", quote="q")],
+            confidence=0.9,
+        )
+    ])
+    db.reset_video("abc")
+    cur = db._conn.execute("SELECT status FROM videos WHERE id = ?", ("abc",))
+    assert cur.fetchone()[0] == "pending"
+
+
+def test_reset_video_clears_findings():
+    from fme.extract import ExtractionItem, EvidenceItem
+    db = Database(":memory:")
+    v = _make_video("abc")
+    db.mark_seen(v)
+    db.save_findings("abc", [
+        ExtractionItem(
+            kind="song", artist="A", title="B",
+            evidence=[EvidenceItem(source="caption", quote="q")],
+            confidence=0.9,
+        )
+    ])
+    db.reset_video("abc")
+    cur = db._conn.execute("SELECT COUNT(*) FROM findings WHERE video_id = ?", ("abc",))
+    assert cur.fetchone()[0] == 0

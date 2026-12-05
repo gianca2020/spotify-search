@@ -19,7 +19,9 @@ class TrackReview:
     title: str
     artist: str
     kind: str
-    reason: str  # "no_match" | "low_confidence"
+    reason: str  # "no_match" | "low_confidence" | "rule_review"
+    candidate_name: str = ""
+    candidate_artist: str = ""
 
 
 @dataclass
@@ -66,7 +68,10 @@ def write_report(videos: list[VideoReport], path: Path) -> None:
         for v in review_videos:
             lines.append(f"### {v.video_id} — {v.url}")
             for r in v.review:
-                lines.append(f'- Could not match: "{r.title}" by {r.artist} ({r.reason})')
+                base = f'- Could not match: "{r.title}" by {r.artist} ({r.reason})'
+                if r.candidate_name:
+                    base += f' — nearest: "{r.candidate_name}" by {r.candidate_artist}'
+                lines.append(base)
             lines.append("")
 
     error_videos = [v for v in videos if v.error]

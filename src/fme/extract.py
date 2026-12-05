@@ -8,6 +8,11 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, field_validator
 
+
+class ExtractionError(Exception):
+    """Raised when Claude subprocess fails or returns unparseable output."""
+
+
 _CREATOR_AUDIO_PHRASES = (
     "original sound",
     "origineel geluid",
@@ -25,8 +30,12 @@ Caption: {description}
 {transcript_section}{onscreen_section}Attached track: {track}
 Attached artists: {artists}
 
-Extract ONLY what the creator is explicitly recommending. Ignore the attached \
-track unless it is the only evidence (caption, voiceover, and on-screen text give nothing).
+Extract what the creator is recommending. The attached track is TikTok's audio \
+attribution — it is what's literally playing in the video and is highly reliable. \
+Include it as a recommendation when the creator appears to be featuring or showcasing \
+that song (even if the caption is vague or hashtag-heavy). If the caption or transcript \
+explicitly name a DIFFERENT song or artist, extract those too — but do not let hashtag \
+mentions alone override the playing track.
 When you quote from the transcript, use source "transcript".
 When you quote text visible on screen, use source "onscreen".
 
@@ -104,17 +113,25 @@ def parse_llm_response(text: str) -> ExtractionResult:
     try:
         data = json.loads(text)
         return ExtractionResult.model_validate(data)
-    except Exception:
-        return ExtractionResult(video_type="unknown", items=[])
+    except Exception as exc:
+        raise ExtractionError(f"unparseable LLM response: {exc}") from exc
 
 
-def _claude_subprocess(prompt: str) -> str:
-    result = subprocess.run(
-        ["claude", "-p", prompt],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+def _claude_subprocess(prompt: str, model: str = "sonnet", timeout_s: int = 60) -> str:
+    try:
+        result = subprocess.run(
+            ["claude", "-p", "--model", model],
+            input=prompt,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ExtractionError(f"claude timed out after {timeout_s}s") from exc
+    if result.returncode != 0:
+        raise ExtractionError(
+            f"claude exited {result.returncode}: {result.stderr[:200]}"
+        )
     return result.stdout
 
 
@@ -127,11 +144,14 @@ def extract(
     onscreen_text: str = "",
     *,
     llm_fn: Callable[[str], str] | None = None,
+    model: str = "sonnet",
+    timeout_s: int = 60,
     min_confidence: float = 0.3,
 ) -> ExtractionResult:
     """Extract music recommendations from caption, transcript, on-screen text, and track metadata."""
     if llm_fn is None:
-        llm_fn = _claude_subprocess
+        def llm_fn(prompt: str) -> str:  # type: ignore[misc]
+            return _claude_subprocess(prompt, model=model, timeout_s=timeout_s)
 
     transcript_section = f"Transcript/voiceover: {transcript}\n" if transcript else ""
     onscreen_section = f"On-screen text: {onscreen_text}\n" if onscreen_text else ""

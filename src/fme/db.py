@@ -1,6 +1,7 @@
 """SQLite state management for fme."""
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 
@@ -32,6 +33,15 @@ CREATE TABLE IF NOT EXISTS added (
     video_id         TEXT NOT NULL REFERENCES videos(id),
     added_at         TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS evidence (
+    video_id   TEXT PRIMARY KEY REFERENCES videos(id),
+    provider   TEXT NOT NULL,
+    transcript TEXT,
+    onscreen   TEXT,
+    errors     TEXT,
+    fetched_at TEXT NOT NULL
+);
 """
 
 
@@ -42,15 +52,17 @@ class Database:
         self._conn.commit()
 
     def unseen_videos(self, ids: list[str]) -> list[str]:
-        """Return ids not yet in the videos table, preserving input order."""
+        """Return ids to process: not in the table, or with status pending/error."""
         if not ids:
             return []
         placeholders = ",".join("?" * len(ids))
         cur = self._conn.execute(
-            f"SELECT id FROM videos WHERE id IN ({placeholders})", ids
+            f"SELECT id FROM videos WHERE id IN ({placeholders})"
+            " AND status IN ('done', 'review', 'skipped')",
+            ids,
         )
-        seen = {row[0] for row in cur.fetchall()}
-        return [i for i in ids if i not in seen]
+        finished = {row[0] for row in cur.fetchall()}
+        return [i for i in ids if i not in finished]
 
     def mark_seen(self, video: VideoMeta, status: str = "pending") -> None:
         """Insert a video record (ignore if already present)."""
@@ -87,6 +99,56 @@ class Database:
                 "INSERT OR IGNORE INTO added (spotify_track_id, video_id, added_at) VALUES (?, ?, ?)",
                 (tid, video_id, _now()),
             )
+        self._conn.commit()
+
+
+    def reset_video(self, video_id: str) -> None:
+        """Delete findings and reset status to pending so the video is retried."""
+        self._conn.execute("DELETE FROM findings WHERE video_id = ?", (video_id,))
+        self._conn.execute(
+            "UPDATE videos SET status = 'pending', error = NULL WHERE id = ?",
+            (video_id,),
+        )
+        self._conn.commit()
+
+    def get_evidence(self, video_id: str):
+        """Return cached Evidence for video_id, or None if not cached."""
+        from fme.evidence import Evidence
+        cur = self._conn.execute(
+            "SELECT provider, transcript, onscreen, errors FROM evidence WHERE video_id = ?",
+            (video_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        provider, transcript, onscreen, errors_json = row
+        return Evidence(
+            provider=provider,
+            transcript=transcript or "",
+            onscreen=onscreen or "",
+            errors=json.loads(errors_json) if errors_json else [],
+        )
+
+    def save_evidence(self, video_id: str, evidence) -> None:
+        """Cache Evidence for video_id (upsert)."""
+        self._conn.execute(
+            "INSERT INTO evidence (video_id, provider, transcript, onscreen, errors, fetched_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(video_id) DO UPDATE SET"
+            "   provider=excluded.provider,"
+            "   transcript=excluded.transcript,"
+            "   onscreen=excluded.onscreen,"
+            "   errors=excluded.errors,"
+            "   fetched_at=excluded.fetched_at",
+            (
+                video_id,
+                evidence.provider,
+                evidence.transcript,
+                evidence.onscreen,
+                json.dumps(evidence.errors),
+                _now(),
+            ),
+        )
         self._conn.commit()
 
 

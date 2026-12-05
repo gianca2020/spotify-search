@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Type
 
-_DEFAULT_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+_DEFAULT_VISION_MODEL = "qwen/qwen3.8-27b"
 _VISION_PROMPT = (
     "Look at these frames from a TikTok video. "
     "What text is displayed on screen? "
