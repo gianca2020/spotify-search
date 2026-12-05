@@ -53,7 +53,6 @@ def test_get_or_create_playlist_creates_new():
         _http=_build_http(
             get_responses=[
                 _resp("GET", 200, {"items": [], "next": None}),
-                _resp("GET", 200, {"id": "me123"}),  # GET /me for user_id
             ],
             post_responses=[
                 _resp("POST", 201, {"id": "new_pl", "name": "fme test"}),
