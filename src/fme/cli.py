@@ -258,7 +258,9 @@ def sync(
             ))
 
         except Exception as e:
+            import traceback
             click.echo(f"    error: {e}")
+            click.echo(traceback.format_exc())
             if not dry_run:
                 db.update_status(v.id, "error", str(e))
 
