@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
@@ -155,38 +156,57 @@ class SpotifyClient:
         token = auth.token()
         return cls(client_id=client_id, access_token=token, token_cache_path=cache_path)
 
-    def _raise_for_status(self, resp: httpx.Response) -> None:
-        if resp.status_code == 429:
-            try:
-                reason = resp.json().get("error", {}).get("reason", "")
-            except Exception:
-                reason = ""
-            if reason == "QUOTA_EXCEEDED":
-                raise SpotifyQuotaError(
-                    "Spotify quota exceeded — if this is a new app, wait 24 h and retry, "
-                    "or request Extended Quota Mode in the Spotify Developer Dashboard."
+    def _request(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+        for _ in range(3):
+            fn = getattr(self._http, method)
+            resp: httpx.Response = fn(url, **kwargs)
+            if resp.status_code == 429:
+                try:
+                    reason = resp.json().get("error", {}).get("reason", "")
+                except Exception:
+                    reason = ""
+                if reason == "QUOTA_EXCEEDED":
+                    raise SpotifyQuotaError(
+                        "Spotify quota exceeded — if this is a new app, wait 24 h and retry, "
+                        "or request Extended Quota Mode in the Spotify Developer Dashboard."
+                    )
+                retry_after = int(resp.headers.get("Retry-After", "1"))
+                logging.warning("Spotify 429 rate-limit — waiting %ds", retry_after)
+                time.sleep(retry_after)
+                continue
+            if not resp.is_success:
+                try:
+                    body = resp.text
+                except Exception:
+                    body = "(unreadable)"
+                logging.error(
+                    "Spotify %s %s → %d  %s",
+                    method.upper(), url, resp.status_code, body[:500],
                 )
-        resp.raise_for_status()
+                resp.raise_for_status()
+            try:
+                return resp.json()
+            except Exception:
+                return {}
+        raise RuntimeError("Spotify rate-limit: exhausted 3 retries after 429")
 
     def _get(self, url: str, **kwargs: Any) -> dict[str, Any]:
-        resp = self._http.get(url, **kwargs)
-        self._raise_for_status(resp)
-        return resp.json()
+        return self._request("get", url, **kwargs)
 
     def _post(self, url: str, **kwargs: Any) -> dict[str, Any]:
-        resp = self._http.post(url, **kwargs)
-        self._raise_for_status(resp)
-        return resp.json()
+        return self._request("post", url, **kwargs)
 
-    def get_or_create_playlist(self, name: str, public: bool = False) -> str:
-        """Return the Spotify playlist ID with this name, creating it if needed."""
-        # Paginate through existing playlists
+    def _put(self, url: str, **kwargs: Any) -> dict[str, Any]:
+        return self._request("put", url, **kwargs)
+
+    def get_or_create_playlist(self, name: str, public: bool = False) -> tuple[str, bool]:
+        """Return (playlist_id, is_new) — is_new=True when the playlist was just created."""
         url: str | None = "/me/playlists"
         while url:
             data = self._get(url, params={"limit": 50})
             for item in data.get("items", []):
                 if item.get("name") == name:
-                    return item["id"]
+                    return item["id"], False
             url = data.get("next")
 
         # Not found — create via /me/playlists (avoids 403 on /users/{id}/playlists in dev mode)
@@ -194,22 +214,22 @@ class SpotifyClient:
             "/me/playlists",
             json={"name": name, "public": public},
         )
-        return created["id"]
+        return created["id"], True
 
     def playlist_track_ids(self, playlist_id: str) -> set[str]:
         """Return all Spotify track IDs currently in the playlist."""
         ids: set[str] = set()
-        url: str | None = f"/playlists/{playlist_id}/tracks"
+        url: str | None = f"/playlists/{playlist_id}/items"
         while url:
             try:
-                data = self._get(url, params={"limit": 100, "fields": "items(track(id)),next"})
+                data = self._get(url, params={"limit": 100, "fields": "items(item(id)),next"})
             except httpx.HTTPStatusError as e:
                 if e.response.status_code == 403:
-                    # Dev-mode apps may lack track-read access; treat playlist as empty
+                    # Dev-mode apps may lack track-read access on playlists they don't own
                     break
                 raise
             for item in data.get("items", []):
-                track = item.get("track") or {}
+                track = item.get("item") or item.get("track") or {}
                 if track.get("id"):
                     ids.add(track["id"])
             url = data.get("next")
@@ -234,11 +254,34 @@ class SpotifyClient:
             for item in items
         ]
 
-    def add_tracks(self, playlist_id: str, track_ids: list[str]) -> None:
-        """Add tracks to the playlist (Spotify max 100 per call)."""
+    def add_tracks(
+        self,
+        playlist_id: str,
+        track_ids: list[str],
+        *,
+        playlist_is_new: bool = False,
+    ) -> None:
+        """Add tracks to the playlist in batches of 100.
+
+        playlist_is_new: set True when the playlist was just created this run
+        (empty). Enables a one-time PUT /items fallback if POST /items returns
+        405, which safely replaces an empty playlist's contents.
+        """
         uris = [f"spotify:track:{tid}" if not tid.startswith("spotify:") else tid for tid in track_ids]
+        endpoint = f"/playlists/{playlist_id}/items"
         for i in range(0, len(uris), 100):
-            self._post(
-                f"/playlists/{playlist_id}/tracks",
-                json={"uris": uris[i : i + 100]},
-            )
+            batch = uris[i : i + 100]
+            try:
+                self._post(endpoint, json={"uris": batch})
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code == 405 and playlist_is_new and i == 0:
+                    # PUT replaces all items — only safe on a newly-created empty playlist
+                    self._put(endpoint, json={"uris": batch})
+                    playlist_is_new = False
+                else:
+                    if e.response.status_code == 405:
+                        logging.error(
+                            "POST /items returned 405 on a non-empty playlist — "
+                            "aborting to avoid overwriting existing tracks"
+                        )
+                    raise

@@ -78,7 +78,7 @@ def sync(
             spotify_client = SpotifyClient.from_auth(client_id)
             playlist_name: str = cfg["spotify"]["playlist_name"]
             public: bool = cfg["spotify"].get("public", False)
-            playlist_id = spotify_client.get_or_create_playlist(playlist_name, public)
+            playlist_id, playlist_is_new = spotify_client.get_or_create_playlist(playlist_name, public)
             existing_track_ids = spotify_client.playlist_track_ids(playlist_id)
         except SpotifyQuotaError as e:
             raise click.ClickException(str(e)) from e
@@ -169,7 +169,8 @@ def sync(
                 ))
 
         if matched_ids:
-            spotify_client.add_tracks(playlist_id, matched_ids)
+            spotify_client.add_tracks(playlist_id, matched_ids, playlist_is_new=playlist_is_new)
+            playlist_is_new = False  # playlist has content after first add
             click.echo(f"    added {len(matched_ids)} track(s) to Spotify")
 
         # Persist to DB
@@ -208,7 +209,7 @@ def spotify_check(playlist: str) -> None:
         client = SpotifyClient.from_auth(client_id)
 
         click.echo(f"Getting or creating playlist '{playlist}'…")
-        playlist_id = client.get_or_create_playlist(playlist, public=False)
+        playlist_id, playlist_is_new = client.get_or_create_playlist(playlist, public=False)
 
         existing = client.playlist_track_ids(playlist_id)
 
@@ -219,7 +220,7 @@ def spotify_check(playlist: str) -> None:
         if track_id in existing:
             click.echo("'Fade Into You' by Mazzy Star is already in the playlist — nothing added.")
         else:
-            client.add_tracks(playlist_id, [track_id])
+            client.add_tracks(playlist_id, [track_id], playlist_is_new=playlist_is_new)
             click.echo(
                 f"Added 'Fade Into You' by Mazzy Star to playlist '{playlist}'.\n"
                 f"https://open.spotify.com/playlist/{playlist_id}"
