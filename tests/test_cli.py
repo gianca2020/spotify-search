@@ -9,6 +9,7 @@ from click.testing import CliRunner
 from fme.cli import main
 from fme.db import Database
 from fme.tiktok import VideoMeta
+from fme.report import TrackAdded
 
 
 def _make_videos(n: int) -> list[VideoMeta]:
@@ -313,3 +314,258 @@ def test_eval_with_evidence_passes_transcript_to_extract():
     call_kwargs = mock_extract.call_args
     assert call_kwargs.kwargs.get("transcript") == "voiceover: fade into you mazzy star"
     assert call_kwargs.kwargs.get("onscreen_text") == "fade into you"
+
+
+# ---------------------------------------------------------------------------
+# Task 4: TrackAdded.via, album/artist CLI loop
+# ---------------------------------------------------------------------------
+
+def test_track_added_has_via_field():
+    """TrackAdded must have an optional via field defaulting to empty string."""
+    t = TrackAdded(title="Halah", artist="Mazzy Star", kind="song",
+                   evidence_source="transcript", evidence_quote="halah")
+    assert hasattr(t, "via")
+    assert t.via == ""
+
+
+def test_sync_album_query_adds_two_tracks():
+    """Album query returning 2 tracks → add_tracks called with both IDs."""
+    from fme.extract import ExtractionResult, ExtractionItem, EvidenceItem
+    from fme.match import CollectionMatch, MatchedTrack
+
+    videos = _make_videos(1)
+    extract_result = ExtractionResult(
+        video_type="album_rec",
+        items=[ExtractionItem(
+            kind="album",
+            title="She Hangs Brightly",
+            artist="Mazzy Star",
+            confidence=0.9,
+            evidence=[EvidenceItem(source="transcript", quote="she hangs brightly")],
+        )],
+    )
+    cm = CollectionMatch(
+        kind="album",
+        entity_id="alb1",
+        entity_name="She Hangs Brightly",
+        entity_artist="Mazzy Star",
+        score=0.95,
+        tracks=[
+            MatchedTrack(track_id="t1", name="Halah", artist="Mazzy Star"),
+            MatchedTrack(track_id="t2", name="Blue Flower", artist="Mazzy Star"),
+        ],
+    )
+
+    runner = CliRunner()
+    mock_spotify = MagicMock()
+    mock_spotify.get_or_create_playlist.return_value = ("pl_id", False)
+    mock_spotify.playlist_track_ids.return_value = set()
+    mock_spotify.search_tracks.return_value = []
+
+    with patch("fme.cli.fetch_collection", return_value=videos), \
+         patch("fme.cli.Database") as MockDB, \
+         patch("fme.cli.SpotifyClient") as MockSpotify, \
+         patch("fme.cli.extract", return_value=extract_result), \
+         patch("fme.cli.find_collection_match", return_value=cm), \
+         patch("fme.cli.write_report") as mock_write_report, \
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}):
+        MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
+        MockSpotify.from_auth.return_value = mock_spotify
+        result = runner.invoke(main, ["sync"])
+
+    assert result.exit_code == 0, result.output
+    mock_spotify.add_tracks.assert_called_once()
+    call_args = mock_spotify.add_tracks.call_args
+    track_ids = call_args.args[1] if len(call_args.args) > 1 else call_args.kwargs.get("track_ids", [])
+    assert set(track_ids) == {"t1", "t2"}
+
+    report_args = mock_write_report.call_args.args[0]
+    added = report_args[0].added
+    assert len(added) == 2
+    assert all(ta.via != "" for ta in added), "via field should be set for album tracks"
+
+
+def test_sync_collection_low_confidence_routes_to_review():
+    """CollectionMatch with score < min_match_score and empty tracks → TrackReview low_confidence."""
+    from fme.extract import ExtractionResult, ExtractionItem, EvidenceItem
+    from fme.match import CollectionMatch
+
+    videos = _make_videos(1)
+    extract_result = ExtractionResult(
+        video_type="artist_rec",
+        items=[ExtractionItem(
+            kind="artist",
+            title="",
+            artist="Beach House",
+            confidence=0.9,
+            evidence=[EvidenceItem(source="transcript", quote="beach house")],
+        )],
+    )
+    cm = CollectionMatch(
+        kind="artist",
+        entity_id="a1",
+        entity_name="Beach",
+        entity_artist="",
+        score=0.75,
+        tracks=[],
+    )
+
+    runner = CliRunner()
+    mock_spotify = MagicMock()
+    mock_spotify.get_or_create_playlist.return_value = ("pl_id", False)
+    mock_spotify.playlist_track_ids.return_value = set()
+
+    with patch("fme.cli.fetch_collection", return_value=videos), \
+         patch("fme.cli.Database") as MockDB, \
+         patch("fme.cli.SpotifyClient") as MockSpotify, \
+         patch("fme.cli.extract", return_value=extract_result), \
+         patch("fme.cli.find_collection_match", return_value=cm), \
+         patch("fme.cli.write_report") as mock_write_report, \
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}):
+        MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
+        MockSpotify.from_auth.return_value = mock_spotify
+        result = runner.invoke(main, ["sync"])
+
+    assert result.exit_code == 0, result.output
+    mock_spotify.add_tracks.assert_not_called()
+    report_args = mock_write_report.call_args.args[0]
+    review = report_args[0].review
+    assert len(review) == 1
+    assert review[0].reason == "low_confidence"
+    assert review[0].candidate_name == "Beach"
+
+
+def test_sync_collection_no_tracks_routes_to_review():
+    """CollectionMatch above min_match_score but tracks=[] → TrackReview no_tracks."""
+    from fme.extract import ExtractionResult, ExtractionItem, EvidenceItem
+    from fme.match import CollectionMatch
+
+    videos = _make_videos(1)
+    extract_result = ExtractionResult(
+        video_type="artist_rec",
+        items=[ExtractionItem(
+            kind="artist",
+            title="",
+            artist="Mazzy Star",
+            confidence=0.9,
+            evidence=[EvidenceItem(source="transcript", quote="mazzy star")],
+        )],
+    )
+    cm = CollectionMatch(
+        kind="artist",
+        entity_id="a1",
+        entity_name="Mazzy Star",
+        entity_artist="",
+        score=0.98,
+        tracks=[],  # confident match but no tracks returned
+    )
+
+    runner = CliRunner()
+    mock_spotify = MagicMock()
+    mock_spotify.get_or_create_playlist.return_value = ("pl_id", False)
+    mock_spotify.playlist_track_ids.return_value = set()
+
+    with patch("fme.cli.fetch_collection", return_value=videos), \
+         patch("fme.cli.Database") as MockDB, \
+         patch("fme.cli.SpotifyClient") as MockSpotify, \
+         patch("fme.cli.extract", return_value=extract_result), \
+         patch("fme.cli.find_collection_match", return_value=cm), \
+         patch("fme.cli.write_report") as mock_write_report, \
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}):
+        MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
+        MockSpotify.from_auth.return_value = mock_spotify
+        result = runner.invoke(main, ["sync"])
+
+    assert result.exit_code == 0, result.output
+    mock_spotify.add_tracks.assert_not_called()
+    report_args = mock_write_report.call_args.args[0]
+    review = report_args[0].review
+    assert len(review) == 1
+    assert review[0].reason == "no_tracks"
+
+
+def test_sync_collection_no_match_routes_to_review():
+    """find_collection_match returning None → TrackReview no_match."""
+    from fme.extract import ExtractionResult, ExtractionItem, EvidenceItem
+
+    videos = _make_videos(1)
+    extract_result = ExtractionResult(
+        video_type="artist_rec",
+        items=[ExtractionItem(
+            kind="artist",
+            title="",
+            artist="Unknown Band",
+            confidence=0.9,
+            evidence=[EvidenceItem(source="transcript", quote="unknown band")],
+        )],
+    )
+
+    runner = CliRunner()
+    mock_spotify = MagicMock()
+    mock_spotify.get_or_create_playlist.return_value = ("pl_id", False)
+    mock_spotify.playlist_track_ids.return_value = set()
+
+    with patch("fme.cli.fetch_collection", return_value=videos), \
+         patch("fme.cli.Database") as MockDB, \
+         patch("fme.cli.SpotifyClient") as MockSpotify, \
+         patch("fme.cli.extract", return_value=extract_result), \
+         patch("fme.cli.find_collection_match", return_value=None), \
+         patch("fme.cli.write_report") as mock_write_report, \
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}):
+        MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
+        MockSpotify.from_auth.return_value = mock_spotify
+        result = runner.invoke(main, ["sync"])
+
+    assert result.exit_code == 0, result.output
+    mock_spotify.add_tracks.assert_not_called()
+    report_args = mock_write_report.call_args.args[0]
+    review = report_args[0].review
+    assert len(review) == 1
+    assert review[0].reason == "no_match"
+
+
+def test_sync_collection_skips_track_already_in_playlist():
+    """A track already in existing_track_ids must not be added again."""
+    from fme.extract import ExtractionResult, ExtractionItem, EvidenceItem
+    from fme.match import CollectionMatch, MatchedTrack
+
+    videos = _make_videos(1)
+    extract_result = ExtractionResult(
+        video_type="album_rec",
+        items=[ExtractionItem(
+            kind="album",
+            title="She Hangs Brightly",
+            artist="Mazzy Star",
+            confidence=0.9,
+            evidence=[EvidenceItem(source="transcript", quote="she hangs brightly")],
+        )],
+    )
+    cm = CollectionMatch(
+        kind="album",
+        entity_id="alb1",
+        entity_name="She Hangs Brightly",
+        entity_artist="Mazzy Star",
+        score=0.95,
+        tracks=[
+            MatchedTrack(track_id="existing_track", name="Halah", artist="Mazzy Star"),
+        ],
+    )
+
+    runner = CliRunner()
+    mock_spotify = MagicMock()
+    mock_spotify.get_or_create_playlist.return_value = ("pl_id", False)
+    mock_spotify.playlist_track_ids.return_value = {"existing_track"}  # already there
+
+    with patch("fme.cli.fetch_collection", return_value=videos), \
+         patch("fme.cli.Database") as MockDB, \
+         patch("fme.cli.SpotifyClient") as MockSpotify, \
+         patch("fme.cli.extract", return_value=extract_result), \
+         patch("fme.cli.find_collection_match", return_value=cm), \
+         patch("fme.cli.write_report"), \
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}):
+        MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
+        MockSpotify.from_auth.return_value = mock_spotify
+        result = runner.invoke(main, ["sync"])
+
+    assert result.exit_code == 0, result.output
+    mock_spotify.add_tracks.assert_not_called()
