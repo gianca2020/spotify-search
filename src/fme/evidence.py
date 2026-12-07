@@ -1,17 +1,31 @@
-"""Single-download evidence pipeline: video → Groq transcript + on-screen text."""
+"""Evidence pipeline: download a video once, then have the Antigravity CLI (`agy`) watch it."""
 from __future__ import annotations
 
 import json
+import re
 import subprocess
-import tempfile
-import time
 from pathlib import Path
 from typing import Any, Protocol, Type
 
 from pydantic import BaseModel
 
-_DEFAULT_WHISPER_MODEL = "whisper-large-v3-turbo"
-_MAX_NO_SPEECH_PROB = 0.8
+_DOWNLOAD_FORMAT = (
+    "best[height<=720][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]"
+)
+
+_PROMPT = """\
+Watch this video and return ONLY JSON (no markdown) in this exact shape:
+{{"spoken": "...", "onscreen": "..."}}
+
+"spoken": the creator's own speech only (voiceover), not lyrics or singing.
+"onscreen": ALL text shown at any point in the video, verbatim and in order. \
+Pay special attention to song titles, artist names and numbered or bulleted lists; \
+include every entry, not just the first few.
+
+Context for spelling (caption and attached track): {hints}
+
+Video: @{filename}
+"""
 
 
 class Evidence(BaseModel):
@@ -27,16 +41,20 @@ class MediaProvider(Protocol):
     def gather(self, video_path: Path, hints: str) -> Evidence: ...
 
 
+class NoVideoStreamError(RuntimeError):
+    """The downloaded file has no video stream (e.g. audio-only .m4a)."""
+
+
 def download_video(
     url: str,
     dest_dir: Path,
     *,
     ydl_class: Type[Any] | None = None,
 ) -> Path:
-    """Download video once to dest_dir using best quality up to 720p."""
+    """Download video once to dest_dir (up to 720p, always with video and audio streams)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     opts: dict[str, Any] = {
-        "format": "best[height<=720][ext=mp4]/best[ext=mp4]/best",
+        "format": _DOWNLOAD_FORMAT,
         "outtmpl": str(dest_dir / "%(id)s.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
@@ -51,216 +69,107 @@ def download_video(
         info = ydl.extract_info(url, download=True)
 
     try:
-        return Path(info["requested_downloads"][0]["filepath"])
+        download = info["requested_downloads"][0]
+        path = Path(download["filepath"])
     except (KeyError, IndexError):
-        fallback = dest_dir / f"{info.get('id', 'video')}.mp4"
-        if fallback.exists():
-            return fallback
-        videos = list(dest_dir.glob("*.*"))
-        if videos:
-            return videos[0]
-        raise FileNotFoundError(f"Could not locate downloaded video in {dest_dir}")
+        download = {}
+        path = None
+    if download.get("vcodec") == "none":
+        raise NoVideoStreamError(f"downloaded file has no video stream: {url}")
+    if path is not None:
+        return path
+
+    fallback = dest_dir / f"{info.get('id', 'video')}.mp4"
+    if fallback.exists():
+        return fallback
+    videos = list(dest_dir.glob("*.*"))
+    if videos:
+        return videos[0]
+    raise FileNotFoundError(f"Could not locate downloaded video in {dest_dir}")
 
 
-class GroqProvider:
-    name = "groq"
+class AgyProvider:
+    """Runs `agy -p` headless on the video; billed to the Google AI subscription login."""
+
+    name = "agy"
 
     def __init__(
         self,
-        api_key: str,
-        max_frames: int = 5,
+        command: str = "agy",
+        model: str | None = None,
+        timeout_s: int = 180,
         *,
-        groq_audio_client: Any = None,
-        groq_vision_client: Any = None,
-        sample_fn: Any = None,
+        _run: Any = None,
     ) -> None:
-        self._api_key = api_key
-        self._max_frames = min(max_frames, 5)
-        self._groq_audio_client = groq_audio_client
-        self._groq_vision_client = groq_vision_client
-        self._sample_fn = sample_fn
+        self._command = command
+        self._model = model
+        self._timeout_s = timeout_s
+        self._run = _run or subprocess.run
 
     def gather(self, video_path: Path, hints: str = "") -> Evidence:
-        errors: list[str] = []
-        transcript = ""
-        onscreen = ""
-
+        """Never raises: failures are collected in Evidence.errors."""
         try:
-            transcript = self._transcribe(video_path, hints)
+            transcript, onscreen = self._ask(video_path, hints)
         except Exception as e:
-            errors.append(f"transcript: {e}")
+            return Evidence(provider=self.name, errors=[str(e) or type(e).__name__])
+        return Evidence(transcript=transcript, onscreen=onscreen, provider=self.name)
 
-        try:
-            onscreen = self._read_frames(video_path)
-        except Exception as e:
-            errors.append(f"onscreen: {e}")
-
-        return Evidence(
-            transcript=transcript,
-            onscreen=onscreen,
-            provider=self.name,
-            errors=errors,
-        )
-
-    def _transcribe(self, video_path: Path, hints: str) -> str:
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-            audio_path = Path(tmp.name)
-
-        subprocess.run(
-            [
-                "ffmpeg", "-i", str(video_path),
-                "-vn", "-ac", "1", "-ar", "16000",
-                str(audio_path), "-y",
-            ],
-            capture_output=True,
-            timeout=120,
-            check=True,
-        )
-
-        client = self._groq_audio_client
-        if client is None:
-            from groq import Groq
-            client = Groq(api_key=self._api_key, max_retries=5)
-
-        with open(audio_path, "rb") as f:
-            resp = client.audio.transcriptions.create(
-                model=_DEFAULT_WHISPER_MODEL,
-                file=(audio_path.name, f.read()),
-                prompt=hints,
-                response_format="verbose_json",
-            )
-
-        segments = getattr(resp, "segments", None) or []
-        kept = [
-            (s.get("text", "") if isinstance(s, dict) else getattr(s, "text", ""))
-            for s in segments
-            if (
-                s.get("no_speech_prob", 0) if isinstance(s, dict)
-                else getattr(s, "no_speech_prob", 0)
-            ) < _MAX_NO_SPEECH_PROB
+    def _ask(self, video_path: Path, hints: str) -> tuple[str, str]:
+        prompt = _PROMPT.format(hints=hints or "(none)", filename=video_path.name)
+        cmd = [
+            self._command, "-p", prompt,
+            "--output-format", "json",
+            "--print-timeout", f"{self._timeout_s}s",
         ]
-        return (" ".join(kept).strip() or getattr(resp, "text", "")).strip()
+        if self._model:
+            cmd += ["--model", self._model]
 
-    def _read_frames(self, video_path: Path) -> str:
-        from fme.frames import FrameSampler, GroqVisionReader
-
-        sampler = FrameSampler(sample_fn=self._sample_fn)
-
-        client = self._groq_vision_client
-        if client is None:
-            from groq import Groq
-            client = Groq(api_key=self._api_key, max_retries=5)
-
-        reader = GroqVisionReader(api_key=self._api_key, client=client)
-
-        with tempfile.TemporaryDirectory(prefix="fme-frames-") as tmp:
-            frames = sampler.sample(video_path, Path(tmp), n_frames=self._max_frames)
-            if not frames:
-                return ""
-            return reader.read_text(frames[: self._max_frames]) or ""
-
-
-_GEMINI_PROMPT = """\
-Watch this video and return a JSON object with three keys:
-- "spoken": the creator's spoken words only (not song lyrics, not singing)
-- "lyrics_heard": "yes" or "no"
-- "onscreen": any text visible on screen (overlays, captions, signs, song title/artist cards)
-If nothing is spoken, return "spoken": "".
-Hints about expected content: {hints}
-Return ONLY the JSON object, no markdown, no explanation."""
-
-
-class GeminiVideoProvider:
-    """Evidence provider that sends the whole video to Gemini in one call."""
-
-    name = "gemini"
-    _INLINE_MAX_BYTES_DEFAULT = 20 * 1024 * 1024  # 20 MB
-
-    def __init__(
-        self,
-        api_key: str,
-        model: str = "gemini-1.5-flash",
-        *,
-        gemini_model: Any = None,
-        upload_fn: Any = None,
-        inline_max_bytes: int | None = None,
-    ) -> None:
-        self._inline_max = (
-            inline_max_bytes
-            if inline_max_bytes is not None
-            else self._INLINE_MAX_BYTES_DEFAULT
-        )
-        if gemini_model is None:
-            try:
-                import google.generativeai as genai
-            except ImportError as exc:
-                raise ImportError(
-                    "google-generativeai is required for GeminiVideoProvider. "
-                    "Install it with: pip install google-generativeai"
-                ) from exc
-            genai.configure(api_key=api_key)
-            self._model = genai.GenerativeModel(model)
-            self._upload_fn = upload_fn or genai.upload_file
-        else:
-            self._model = gemini_model
-            self._upload_fn = upload_fn
-
-    def gather(self, video_path: Path, hints: str = "") -> Evidence:
-        errors: list[str] = []
         try:
-            size = video_path.stat().st_size
-            if size > self._inline_max:
-                content = self._upload_video(video_path, errors)
-                if content is None:
-                    return Evidence(provider=self.name, errors=errors)
-            else:
-                with open(video_path, "rb") as fh:
-                    content = {"mime_type": "video/mp4", "data": fh.read()}
-
-            prompt = _GEMINI_PROMPT.format(hints=hints or "none given")
-            raw = self._generate_with_retry([content, prompt])
-            data = json.loads(raw)
-
-            return Evidence(
-                transcript=data.get("spoken", ""),
-                onscreen=data.get("onscreen", ""),
-                provider=self.name,
-                errors=errors,
+            proc = self._run(
+                cmd,
+                cwd=video_path.parent,  # agy only reads files inside its working directory
+                capture_output=True,
+                text=True,
+                timeout=self._timeout_s + 10,
             )
-        except Exception as e:
-            errors.append(f"gemini error: {e}")
-            return Evidence(provider=self.name, errors=errors)
+        except FileNotFoundError as e:
+            raise RuntimeError(f"agy not found ({self._command}): {e}") from e
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(f"agy timed out after {self._timeout_s}s") from e
 
-    def _upload_video(self, video_path: Path, errors: list[str]) -> Any:
+        if proc.returncode != 0:
+            raise RuntimeError(f"agy exited {proc.returncode}: {proc.stderr[:200]}")
+
         try:
-            file_ref = self._upload_fn(str(video_path), mime_type="video/mp4")
-            # Poll until the file is ready (ACTIVE) or give up after ~30 s
-            for _ in range(6):
-                state = getattr(getattr(file_ref, "state", None), "name", "ACTIVE")
-                if state != "PROCESSING":
-                    break
-                time.sleep(5)
-            state = getattr(getattr(file_ref, "state", None), "name", "ACTIVE")
-            if state != "ACTIVE":
-                errors.append(f"Gemini file upload stalled in state {state}")
-                return None
-            return file_ref
-        except Exception as e:
-            errors.append(f"gemini upload error: {e}")
-            return None
+            envelope = json.loads(proc.stdout)
+            status = envelope.get("status")
+            response = envelope.get("response", "")
+        except (ValueError, AttributeError) as e:
+            raise RuntimeError(f"agy output unparseable: {proc.stdout[:200]!r}") from e
+        if status != "SUCCESS":
+            raise RuntimeError(f"agy status {status}: {str(response)[:200]}")
 
-    def _generate_with_retry(self, contents: list, max_retries: int = 5) -> str:
-        last_exc: Exception | None = None
-        for attempt in range(max_retries):
-            try:
-                response = self._model.generate_content(contents)
-                return response.text
-            except Exception as exc:
-                last_exc = exc
-                msg = str(exc)
-                if "RESOURCE_EXHAUSTED" in msg or "429" in msg:
-                    time.sleep(2 ** attempt)
-                    continue
-                raise
-        assert last_exc is not None
-        raise last_exc
+        return _parse_response(str(response))
+
+
+def _parse_response(text: str) -> tuple[str, str]:
+    """Parse the model's {"spoken", "onscreen"} JSON, tolerating code fences."""
+    text = text.strip()
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if m:
+        text = m.group(1).strip()
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except ValueError as e:
+        raise RuntimeError(f"agy response unparseable: {text[:200]!r}") from e
+    return _as_text(data.get("spoken")), _as_text(data.get("onscreen"))
+
+
+def _as_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return "\n".join(str(v) for v in value)
+    return str(value)

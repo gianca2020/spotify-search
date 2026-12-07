@@ -14,7 +14,6 @@ dependencies = [
     "tomli>=2",
     "click",
     "httpx",
-    "groq>=0.11",
     "python-dotenv",
     "rapidfuzz",
 ]
@@ -25,9 +24,6 @@ fme = "fme.cli:main"
 [project.optional-dependencies]
 dev = [
     "pytest",
-]
-gemini = [
-    "google-generativeai",
 ]
 
 [tool.hatch.build.targets.wheel]
