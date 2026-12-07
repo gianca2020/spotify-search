@@ -51,7 +51,7 @@ cover  = "original"   # original | skip
 
 [evidence]
 provider = "agy"      # agy | off (off = caption and attached track only)
-timeout_s = 180       # per-video limit for the agy call
+timeout_s = 600       # per-video limit for the agy call
 # model = ""          # optional --model for agy
 # command = "agy"     # optional path to agy if it isn't on PATH
 
