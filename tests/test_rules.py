@@ -114,3 +114,19 @@ def test_resolve_album_full_gives_n_none():
     queries = resolve(result, cfg)
     assert len(queries) == 1
     assert queries[0].n is None
+
+
+def test_resolve_attaches_item_evidence_to_each_query():
+    from fme.extract import EvidenceItem, ExtractionItem, ExtractionResult
+    from fme.rules import resolve
+
+    def item(title, quote):
+        return ExtractionItem(kind="song", artist="A", title=title, confidence=0.9,
+                              evidence=[EvidenceItem(source="transcript", quote=quote)])
+
+    result = ExtractionResult(video_type="song_list", items=[item("One", "q1"), item("Two", "q2")])
+
+    q1, q2 = resolve(result, {})
+
+    assert [e.quote for e in q1.evidence] == ["q1"]
+    assert [e.quote for e in q2.evidence] == ["q2"]

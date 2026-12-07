@@ -232,13 +232,16 @@ class SpotifyClient:
         )
         return created["id"], True
 
-    def playlist_track_ids(self, playlist_id: str) -> set[str]:
-        """Return all Spotify track IDs currently in the playlist."""
-        ids: set[str] = set()
+    def playlist_tracks(self, playlist_id: str) -> dict[str, str]:
+        """Return {track_id: "name – artists"} for every track in the playlist."""
+        tracks: dict[str, str] = {}
         url: str | None = f"/playlists/{playlist_id}/items"
         while url:
             try:
-                data = self._get(url, params={"limit": 100, "fields": "items(item(id)),next"})
+                data = self._get(
+                    url,
+                    params={"limit": 100, "fields": "items(item(id,name,artists(name))),next"},
+                )
             except httpx.HTTPStatusError as e:
                 if e.response.status_code == 403:
                     # Dev-mode apps may lack track-read access on playlists they don't own
@@ -247,9 +250,14 @@ class SpotifyClient:
             for item in data.get("items", []):
                 track = item.get("item") or item.get("track") or {}
                 if track.get("id"):
-                    ids.add(track["id"])
+                    artists = ", ".join(a.get("name", "") for a in track.get("artists") or [])
+                    tracks[track["id"]] = f"{track.get('name', '')} – {artists}"
             url = data.get("next")
-        return ids
+        return tracks
+
+    def playlist_track_ids(self, playlist_id: str) -> set[str]:
+        """Return all Spotify track IDs currently in the playlist."""
+        return set(self.playlist_tracks(playlist_id))
 
     def search_track(self, title: str, artist: str) -> str | None:
         """Return the first matching Spotify track ID, or None."""

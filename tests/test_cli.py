@@ -323,7 +323,7 @@ def test_eval_with_evidence_passes_transcript_to_extract():
 def test_track_added_has_via_field():
     """TrackAdded must have an optional via field defaulting to empty string."""
     t = TrackAdded(title="Halah", artist="Mazzy Star", kind="song",
-                   evidence_source="transcript", evidence_quote="halah")
+                   evidence=[])
     assert hasattr(t, "via")
     assert t.via == ""
 
@@ -334,6 +334,7 @@ def test_sync_album_query_adds_two_tracks():
     from fme.match import CollectionMatch, MatchedTrack
 
     videos = _make_videos(1)
+    videos[0].description = "she hangs brightly"
     extract_result = ExtractionResult(
         video_type="album_rec",
         items=[ExtractionItem(
@@ -341,7 +342,7 @@ def test_sync_album_query_adds_two_tracks():
             title="She Hangs Brightly",
             artist="Mazzy Star",
             confidence=0.9,
-            evidence=[EvidenceItem(source="transcript", quote="she hangs brightly")],
+            evidence=[EvidenceItem(source="caption", quote="she hangs brightly")],
         )],
     )
     cm = CollectionMatch(
@@ -391,6 +392,7 @@ def test_sync_collection_low_confidence_routes_to_review():
     from fme.match import CollectionMatch
 
     videos = _make_videos(1)
+    videos[0].description = "beach house"
     extract_result = ExtractionResult(
         video_type="artist_rec",
         items=[ExtractionItem(
@@ -398,7 +400,7 @@ def test_sync_collection_low_confidence_routes_to_review():
             title="",
             artist="Beach House",
             confidence=0.9,
-            evidence=[EvidenceItem(source="transcript", quote="beach house")],
+            evidence=[EvidenceItem(source="caption", quote="beach house")],
         )],
     )
     cm = CollectionMatch(
@@ -441,6 +443,7 @@ def test_sync_collection_no_tracks_routes_to_review():
     from fme.match import CollectionMatch
 
     videos = _make_videos(1)
+    videos[0].description = "mazzy star"
     extract_result = ExtractionResult(
         video_type="artist_rec",
         items=[ExtractionItem(
@@ -448,7 +451,7 @@ def test_sync_collection_no_tracks_routes_to_review():
             title="",
             artist="Mazzy Star",
             confidence=0.9,
-            evidence=[EvidenceItem(source="transcript", quote="mazzy star")],
+            evidence=[EvidenceItem(source="caption", quote="mazzy star")],
         )],
     )
     cm = CollectionMatch(
@@ -489,6 +492,7 @@ def test_sync_collection_no_match_routes_to_review():
     from fme.extract import ExtractionResult, ExtractionItem, EvidenceItem
 
     videos = _make_videos(1)
+    videos[0].description = "unknown band"
     extract_result = ExtractionResult(
         video_type="artist_rec",
         items=[ExtractionItem(
@@ -496,7 +500,7 @@ def test_sync_collection_no_match_routes_to_review():
             title="",
             artist="Unknown Band",
             confidence=0.9,
-            evidence=[EvidenceItem(source="transcript", quote="unknown band")],
+            evidence=[EvidenceItem(source="caption", quote="unknown band")],
         )],
     )
 
@@ -530,6 +534,7 @@ def test_sync_collection_skips_track_already_in_playlist():
     from fme.match import CollectionMatch, MatchedTrack
 
     videos = _make_videos(1)
+    videos[0].description = "she hangs brightly"
     extract_result = ExtractionResult(
         video_type="album_rec",
         items=[ExtractionItem(
@@ -537,7 +542,7 @@ def test_sync_collection_skips_track_already_in_playlist():
             title="She Hangs Brightly",
             artist="Mazzy Star",
             confidence=0.9,
-            evidence=[EvidenceItem(source="transcript", quote="she hangs brightly")],
+            evidence=[EvidenceItem(source="caption", quote="she hangs brightly")],
         )],
     )
     cm = CollectionMatch(
@@ -588,7 +593,7 @@ def _song_result(title: str = "Omaha", artist: str = "Moby Grape") -> Extraction
         video_type="song_feature",
         items=[ExtractionItem(
             kind="song", artist=artist, title=title, confidence=0.9,
-            evidence=[_Ev(source="transcript", quote=f"{artist}, {title}")],
+            evidence=[_Ev(source="caption", quote=f"{artist}, {title}")],
         )],
     )
 
@@ -625,7 +630,9 @@ def _http_404() -> httpx.HTTPStatusError:
 def _sync(tmp_path, monkeypatch, *, args=(), videos=None, db=None, spotify=None,
           extract_fn=None, match=None, cfg_path=None, env=None):
     monkeypatch.chdir(tmp_path)
-    videos = videos if videos is not None else _make_videos(1)
+    if videos is None:
+        videos = _make_videos(1)
+        videos[0].description = "Moby Grape, Omaha"
     db = db if db is not None else Database(":memory:")
     spotify = spotify if spotify is not None else _spotify()
     cfg_path = cfg_path or _write_cfg(tmp_path)
@@ -634,7 +641,9 @@ def _sync(tmp_path, monkeypatch, *, args=(), videos=None, db=None, spotify=None,
         patch("fme.cli.Database", return_value=db),
         patch("fme.cli.SpotifyClient"),
         patch("fme.cli.extract", side_effect=extract_fn or (lambda **kw: _song_result())),
-        patch("fme.cli.find_match", return_value=match),
+        patch("fme.cli.find_match", **(
+            {"side_effect": match} if isinstance(match, list) else {"return_value": match}
+        )),
         patch("fme.cli.load_dotenv"),
         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake", "GROQ_API_KEY": "", **(env or {})}),
     ]
@@ -782,3 +791,123 @@ def test_cached_evidence_with_errors_is_refetched(tmp_path, monkeypatch):
 
     gather.assert_called_once()
     assert db.get_evidence("vid000").errors == []
+
+
+# ---------------------------------------------------------------------------
+# Step 3: per-track provenance
+# ---------------------------------------------------------------------------
+
+def _m(track_id: str, name: str = "Omaha", artist: str = "Moby Grape", score: float = 0.97) -> MatchResult:
+    return MatchResult(track_id=track_id, score=score, candidate_name=name, candidate_artist=artist)
+
+
+def _report_text(tmp_path) -> str:
+    reports = list((tmp_path / "reports").glob("*.md"))
+    assert len(reports) == 1
+    return reports[0].read_text()
+
+
+def _two_song_extract(**kw) -> ExtractionResult:
+    def it(title, quote):
+        return ExtractionItem(kind="song", artist="A", title=title, confidence=0.9,
+                              evidence=[_Ev(source="caption", quote=quote)])
+    return ExtractionResult(video_type="song_list",
+                            items=[it("One", "first song one"), it("Two", "second song two")])
+
+
+def test_sync_each_track_reports_its_own_evidence_quote(tmp_path, monkeypatch):
+    videos = _make_videos(1)
+    videos[0].description = "first song one / second song two"
+
+    result, _, _ = _sync(
+        tmp_path, monkeypatch, videos=videos,
+        extract_fn=lambda **kw: _two_song_extract(),
+        match=[_m("t1", "One", "A"), _m("t2", "Two", "A")],
+    )
+
+    assert result.exit_code == 0, result.output
+    text = _report_text(tmp_path)
+    one = text[text.index('- "One" by'):text.index('- "Two" by')]
+    two = text[text.index('- "Two" by'):]
+    assert '"first song one"' in one and '"second song two"' not in one
+    assert '"second song two"' in two and '"first song one"' not in two
+
+
+def test_sync_unverified_quote_goes_to_review_and_is_not_added(tmp_path, monkeypatch):
+    videos = _make_videos(1)
+    videos[0].description = "nothing relevant"
+    extract_result = ExtractionResult(video_type="song_feature", items=[ExtractionItem(
+        kind="song", artist="Moby Grape", title="Omaha", confidence=0.9,
+        evidence=[_Ev(source="transcript", quote="Moby Grape, Omaha")],
+    )])
+
+    result, db, sp = _sync(
+        tmp_path, monkeypatch, videos=videos, extract_fn=lambda **kw: extract_result, match=_m("t1"),
+    )
+
+    assert result.exit_code == 0, result.output
+    sp.add_tracks.assert_not_called()
+    assert db._conn.execute("SELECT COUNT(*) FROM added").fetchone()[0] == 0
+    text = _report_text(tmp_path)
+    assert "quote_not_in_evidence" in text
+    assert "✗ quote not found" in text
+
+
+def test_sync_already_in_playlist_is_recorded_and_reported(tmp_path, monkeypatch):
+    sp = _spotify()
+    sp.playlist_track_ids.return_value = {"t1"}
+
+    result, db, sp = _sync(tmp_path, monkeypatch, spotify=sp, match=_m("t1"))
+
+    assert result.exit_code == 0, result.output
+    sp.add_tracks.assert_not_called()
+    assert db._conn.execute("SELECT spotify_track_id FROM added").fetchall() == [("t1",)]
+    text = _report_text(tmp_path)
+    assert "(already in playlist)" in text
+    assert "✓ quote found" in text
+
+
+def test_sync_same_track_twice_in_one_video_is_not_flagged_already_in_playlist(tmp_path, monkeypatch):
+    videos = _make_videos(1)
+    videos[0].description = "first song one / second song two"
+
+    result, _, sp = _sync(
+        tmp_path, monkeypatch, videos=videos,
+        extract_fn=lambda **kw: _two_song_extract(),
+        match=[_m("t1"), _m("t1")],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert sp.add_tracks.call_args.args[1] == ["t1"]
+    assert "(already in playlist)" not in _report_text(tmp_path)
+
+
+def test_sync_report_lists_playlist_tracks_with_no_source(tmp_path, monkeypatch):
+    sp = _spotify()
+    sp.playlist_tracks.return_value = {"t1": "Omaha – Moby Grape", "t9": "Good Ol' Days – Hayley Williams"}
+
+    result, _, _ = _sync(tmp_path, monkeypatch, spotify=sp, match=_m("t1"))
+
+    assert result.exit_code == 0, result.output
+    text = _report_text(tmp_path)
+    assert "## In playlist, no source" in text
+    assert "Good Ol' Days – Hayley Williams" in text
+    after = text.split("## In playlist, no source")[1]
+    assert "Omaha – Moby Grape" not in after
+
+
+def test_sync_writes_report_for_unaccounted_tracks_even_with_no_new_videos(tmp_path, monkeypatch):
+    sp = _spotify()
+    sp.playlist_tracks.return_value = {"t9": "Mystery – Someone"}
+
+    result, _, _ = _sync(tmp_path, monkeypatch, spotify=sp, videos=[])
+
+    assert result.exit_code == 0, result.output
+    assert "Mystery – Someone" in _report_text(tmp_path)
+
+
+def test_sync_dry_run_does_not_read_playlist_names(tmp_path, monkeypatch):
+    result, _, sp = _sync(tmp_path, monkeypatch, args=["--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    sp.playlist_tracks.assert_not_called()

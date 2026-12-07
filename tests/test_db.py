@@ -264,3 +264,13 @@ def test_save_findings_replaces_existing_rows_for_video():
 
     n = db._conn.execute("SELECT COUNT(*) FROM findings WHERE video_id='v1'").fetchone()[0]
     assert n == 1
+
+
+def test_added_track_ids_returns_every_recorded_track():
+    db = Database(":memory:")
+    db.mark_seen(_make_video("v1"))
+    db.mark_seen(_make_video("v2"))
+    db.save_added("v1", ["t1", "t2"])
+    db.save_added("v2", ["t3"])
+
+    assert db.added_track_ids() == {"t1", "t2", "t3"}

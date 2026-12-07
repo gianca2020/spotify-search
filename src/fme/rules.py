@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from fme.extract import ExtractionResult
+from fme.extract import EvidenceItem, ExtractionResult
 
 _MIN_CONFIDENCE = 0.4
 
@@ -17,6 +17,7 @@ class TrackQuery:
     original_artist: str | None = None
     n: int | None = None          # top-N tracks for album/artist queries
     for_review: bool = False      # skip matching; send directly to review report
+    evidence: list[EvidenceItem] = field(default_factory=list)  # quotes behind this item
 
 
 def resolve(result: ExtractionResult, config: dict) -> list[TrackQuery]:
@@ -53,6 +54,7 @@ def resolve(result: ExtractionResult, config: dict) -> list[TrackQuery]:
                     kind="album",
                     n=n,
                     for_review=(album_rule == "review"),
+                    evidence=item.evidence,
                 )
             )
             continue
@@ -67,6 +69,7 @@ def resolve(result: ExtractionResult, config: dict) -> list[TrackQuery]:
                     kind="artist",
                     n=1 if artist_rule == "top_track" else None,
                     for_review=(artist_rule == "review"),
+                    evidence=item.evidence,
                 )
             )
             continue
@@ -82,6 +85,7 @@ def resolve(result: ExtractionResult, config: dict) -> list[TrackQuery]:
                 kind=item.kind,
                 is_cover=item.is_cover,
                 original_artist=item.original_artist,
+                evidence=item.evidence,
             )
         )
 

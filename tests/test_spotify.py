@@ -550,3 +550,22 @@ def test_request_401_without_auth_raises():
 
     with pytest.raises(httpx.HTTPStatusError):
         client._get("/me")
+
+
+def test_playlist_tracks_returns_labels_with_name_and_artists():
+    client = SpotifyClient(
+        client_id="test-id",
+        access_token="fake-token",
+        _http=_build_http(
+            get_responses=[_resp("GET", 200, {
+                "items": [
+                    {"item": {"id": "t1", "name": "Omaha", "artists": [{"name": "Moby Grape"}]}},
+                    {"track": {"id": "t2", "name": "Duet", "artists": [{"name": "A"}, {"name": "B"}]}},
+                ],
+                "next": None,
+            })],
+            post_responses=[],
+        ),
+    )
+
+    assert client.playlist_tracks("pl123") == {"t1": "Omaha – Moby Grape", "t2": "Duet – A, B"}

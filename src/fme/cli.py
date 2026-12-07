@@ -14,10 +14,19 @@ from fme.match import find_match, find_collection_match
 from fme.rules import resolve
 from fme.tiktok import fetch_collection
 from fme.spotify import SpotifyClient, SpotifyQuotaError
-from fme.report import VideoReport, TrackAdded, TrackReview, write_report
+from fme.report import EvidenceLine, VideoReport, TrackAdded, TrackReview, write_report
+from fme.verify import evidence_verified, quote_verified
 
 _DB_PATH = "data/fme.db"
 _DEFAULT_CONFIG = "config.toml"
+
+
+def _evidence_lines(evidence: list, texts: dict[str, str]) -> list[EvidenceLine]:
+    """Turn an item's quotes into report lines, each marked verified or not."""
+    return [
+        EvidenceLine(ev.source, ev.quote, quote_verified(ev.source, ev.quote, **texts))
+        for ev in evidence
+    ]
 
 
 def _load_config(path: str) -> dict:
@@ -178,9 +187,18 @@ def sync(
             )
             queries = resolve(result, cfg)
 
+            # Texts a quote can be checked against, keyed by evidence source.
+            texts = dict(
+                caption=v.description or "",
+                track=" ".join(filter(None, [v.track] + (v.artists or []))),
+                transcript=transcript,
+                onscreen=onscreen_text,
+            )
+
             if queries:
                 for q in queries:
-                    click.echo(f"    → {q.kind}: {q.artist!r} — {q.title!r}")
+                    note = "" if evidence_verified(q.evidence, **texts) else "  [quote not found in evidence]"
+                    click.echo(f"    → {q.kind}: {q.artist!r} — {q.title!r}{note}")
             else:
                 click.echo(f"    → {result.video_type}")
 
@@ -201,24 +219,43 @@ def sync(
 
             tracks_added: list[TrackAdded] = []
             review_items: list[TrackReview] = []
-            matched_ids: list[str] = []
-
-            best_ev = next(
-                (ev for item in result.items for ev in item.evidence if ev.source != "track"),
-                None,
-            )
-            ev_source = best_ev.source if best_ev else "track"
-            ev_quote = best_ev.quote if best_ev else ""
+            matched_ids: list[str] = []       # new tracks to add to the playlist
+            existing_ids: list[str] = []      # matched tracks already in the playlist
 
             market: str = cfg.get("spotify", {}).get("market", "US")
 
+            def _accept(track_id: str, added: TrackAdded) -> None:
+                """Account for a matched track: queue it for adding, or note it's already there."""
+                if track_id in matched_ids or track_id in existing_ids:
+                    return  # same track matched twice within this video
+                if track_id in existing_track_ids:
+                    added.already_in_playlist = True
+                    existing_ids.append(track_id)
+                else:
+                    existing_track_ids.add(track_id)
+                    matched_ids.append(track_id)
+                tracks_added.append(added)
+
             for query in queries:
+                ev_lines = _evidence_lines(query.evidence, texts)
+
                 if query.for_review:
                     review_items.append(TrackReview(
                         title=query.title,
                         artist=query.artist,
                         kind=query.kind,
                         reason="rule_review",
+                        evidence=ev_lines,
+                    ))
+                    continue
+
+                if not evidence_verified(query.evidence, **texts):
+                    review_items.append(TrackReview(
+                        title=query.title,
+                        artist=query.artist,
+                        kind=query.kind,
+                        reason="quote_not_in_evidence",
+                        evidence=ev_lines,
                     ))
                     continue
 
@@ -236,6 +273,7 @@ def sync(
                             artist=query.artist,
                             kind=query.kind,
                             reason="no_match",
+                            evidence=ev_lines,
                         ))
                     elif not cm.tracks:
                         reason = "low_confidence" if cm.score < min_match_score else "no_tracks"
@@ -246,36 +284,34 @@ def sync(
                             reason=reason,
                             candidate_name=cm.entity_name,
                             candidate_artist=cm.entity_artist,
+                            evidence=ev_lines,
                         ))
                     else:
                         via_label = f"{query.kind}: {cm.entity_name}"
                         for track in cm.tracks:
-                            if track.track_id in existing_track_ids:
-                                continue
-                            existing_track_ids.add(track.track_id)
-                            matched_ids.append(track.track_id)
-                            tracks_added.append(TrackAdded(
+                            _accept(track.track_id, TrackAdded(
                                 title=track.name,
                                 artist=track.artist,
                                 kind=query.kind,
-                                evidence_source=ev_source,
-                                evidence_quote=ev_quote,
+                                evidence=ev_lines,
                                 via=via_label,
+                                spotify_name=track.name,
+                                spotify_artist=track.artist,
+                                score=cm.score,
                             ))
                     continue
 
                 match = find_match(spotify_client, query, review_floor=review_floor)
                 if match is not None and match.score >= min_match_score:
-                    if match.track_id not in existing_track_ids:
-                        existing_track_ids.add(match.track_id)
-                        matched_ids.append(match.track_id)
-                        tracks_added.append(TrackAdded(
-                            title=query.title,
-                            artist=query.artist,
-                            kind=query.kind,
-                            evidence_source=ev_source,
-                            evidence_quote=ev_quote,
-                        ))
+                    _accept(match.track_id, TrackAdded(
+                        title=query.title,
+                        artist=query.artist,
+                        kind=query.kind,
+                        evidence=ev_lines,
+                        spotify_name=match.candidate_name,
+                        spotify_artist=match.candidate_artist,
+                        score=match.score,
+                    ))
                 elif match is not None:
                     review_items.append(TrackReview(
                         title=query.title,
@@ -284,6 +320,7 @@ def sync(
                         reason="low_confidence",
                         candidate_name=match.candidate_name,
                         candidate_artist=match.candidate_artist,
+                        evidence=ev_lines,
                     ))
                 else:
                     review_items.append(TrackReview(
@@ -291,14 +328,18 @@ def sync(
                         artist=query.artist,
                         kind=query.kind,
                         reason="no_match",
+                        evidence=ev_lines,
                     ))
 
             if matched_ids:
                 spotify_client.add_tracks(playlist_id, matched_ids, playlist_is_new=playlist_is_new)
-                # Record immediately: a crash after this point must not lose the tracks.
-                db.save_added(v.id, matched_ids)
                 playlist_is_new = False
                 click.echo(f"    added {len(matched_ids)} track(s) to Spotify")
+            # Record immediately: a crash after this point must not lose the tracks.
+            # `added` means "tracks accounted for by a video", so tracks that were already
+            # in the playlist are recorded too.
+            if matched_ids or existing_ids:
+                db.save_added(v.id, matched_ids + existing_ids)
 
             # Status rules (F10 fix)
             if result.video_type == "not_music_rec":
@@ -321,6 +362,8 @@ def sync(
                 status=status,
                 added=tracks_added,
                 review=review_items,
+                caption=v.description or "",
+                attached_track=" — ".join(filter(None, [v.track, ", ".join(v.artists or [])])),
             ))
 
         except Exception as e:
@@ -333,10 +376,22 @@ def sync(
                     video_id=v.id, url=v.url, status="error", error=str(e),
                 ))
 
-    if not dry_run and video_reports:
+    unaccounted: list[str] = []
+    if not dry_run:
+        # Playlist tracks that no video accounts for (the tool never removes them).
+        try:
+            accounted = db.added_track_ids()
+            unaccounted = [
+                label for tid, label in spotify_client.playlist_tracks(playlist_id).items()
+                if tid not in accounted
+            ]
+        except Exception as e:  # don't lose the run's report over this
+            click.echo(f"\ncould not list unaccounted playlist tracks: {e}")
+
+    if not dry_run and (video_reports or unaccounted):
         os.makedirs("reports", exist_ok=True)
         report_path = Path(f"reports/{date.today().isoformat()}.md")
-        write_report(video_reports, report_path)
+        write_report(video_reports, report_path, unaccounted=unaccounted)
         click.echo(f"\nReport written to {report_path}")
 
 
