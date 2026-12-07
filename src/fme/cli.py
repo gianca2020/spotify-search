@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from fme.db import Database
 from fme.evidence import GroqProvider, GeminiVideoProvider, download_video
 from fme.extract import extract
+from fme.match import find_match, find_collection_match
 from fme.rules import resolve
 from fme.tiktok import fetch_collection
 from fme.spotify import SpotifyClient, SpotifyQuotaError
@@ -175,7 +176,6 @@ def sync(
                 continue
 
             # --- Spotify matching ---
-            from fme.match import find_match
 
             tracks_added: list[TrackAdded] = []
             review_items: list[TrackReview] = []
@@ -185,6 +185,10 @@ def sync(
                 (ev for item in result.items for ev in item.evidence if ev.source != "track"),
                 None,
             )
+            ev_source = best_ev.source if best_ev else "track"
+            ev_quote = best_ev.quote if best_ev else ""
+
+            market: str = cfg.get("spotify", {}).get("market", "US")
 
             for query in queries:
                 if query.for_review:
@@ -196,6 +200,48 @@ def sync(
                     ))
                     continue
 
+                if query.kind in ("album", "artist"):
+                    cm = find_collection_match(
+                        spotify_client,
+                        query,
+                        review_floor=review_floor,
+                        min_match_score=min_match_score,
+                        market=market,
+                    )
+                    if cm is None:
+                        review_items.append(TrackReview(
+                            title=query.title,
+                            artist=query.artist,
+                            kind=query.kind,
+                            reason="no_match",
+                        ))
+                    elif not cm.tracks:
+                        reason = "low_confidence" if cm.score < min_match_score else "no_tracks"
+                        review_items.append(TrackReview(
+                            title=query.title,
+                            artist=query.artist,
+                            kind=query.kind,
+                            reason=reason,
+                            candidate_name=cm.entity_name,
+                            candidate_artist=cm.entity_artist,
+                        ))
+                    else:
+                        via_label = f"{query.kind}: {cm.entity_name}"
+                        for track in cm.tracks:
+                            if track.track_id in existing_track_ids:
+                                continue
+                            existing_track_ids.add(track.track_id)
+                            matched_ids.append(track.track_id)
+                            tracks_added.append(TrackAdded(
+                                title=track.name,
+                                artist=track.artist,
+                                kind=query.kind,
+                                evidence_source=ev_source,
+                                evidence_quote=ev_quote,
+                                via=via_label,
+                            ))
+                    continue
+
                 match = find_match(spotify_client, query, review_floor=review_floor)
                 if match is not None and match.score >= min_match_score:
                     if match.track_id not in existing_track_ids:
@@ -205,8 +251,8 @@ def sync(
                             title=query.title,
                             artist=query.artist,
                             kind=query.kind,
-                            evidence_source=best_ev.source if best_ev else "track",
-                            evidence_quote=best_ev.quote if best_ev else query.title,
+                            evidence_source=ev_source,
+                            evidence_quote=ev_quote,
                         ))
                 elif match is not None:
                     review_items.append(TrackReview(

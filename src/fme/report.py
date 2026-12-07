@@ -12,6 +12,7 @@ class TrackAdded:
     kind: str
     evidence_source: str
     evidence_quote: str
+    via: str = ""
 
 
 @dataclass
@@ -58,6 +59,8 @@ def write_report(videos: list[VideoReport], path: Path) -> None:
             lines.append(f"### {v.video_id} — {v.url}")
             for t in v.added:
                 lines.append(f'- "{t.title}" by {t.artist} (`{t.kind}`)')
+                if t.via:
+                    lines.append(f'  - via {t.via}')
                 if t.evidence_quote:
                     lines.append(f'  - {t.evidence_source}: "{t.evidence_quote}"')
             lines.append("")
@@ -68,6 +71,7 @@ def write_report(videos: list[VideoReport], path: Path) -> None:
         for v in review_videos:
             lines.append(f"### {v.video_id} — {v.url}")
             for r in v.review:
+                # reason: no_match | low_confidence | rule_review | no_tracks
                 base = f'- Could not match: "{r.title}" by {r.artist} ({r.reason})'
                 if r.candidate_name:
                     base += f' — nearest: "{r.candidate_name}" by {r.candidate_artist}'
