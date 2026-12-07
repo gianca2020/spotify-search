@@ -8,7 +8,7 @@ import httpx
 from dotenv import load_dotenv
 
 from fme.db import Database
-from fme.evidence import AgyProvider, download_video
+from fme.evidence import NO_VIDEO_PROVIDER, AgyProvider, Evidence, NoVideoStreamError, download_video
 from fme.extract import extract
 from fme.match import find_match, find_collection_match
 from fme.rules import resolve
@@ -20,6 +20,7 @@ from fme.verify import evidence_verified, quote_verified
 _DB_PATH = "data/fme.db"
 _DEFAULT_CONFIG = "config.toml"
 _MAX_EVIDENCE_FAILURES = 3
+_SLIDESHOW_NOTE = "no video (photo slideshow) — caption/TikTok audio only"
 
 
 def _evidence_lines(evidence: list, texts: dict[str, str]) -> list[EvidenceLine]:
@@ -159,21 +160,30 @@ def sync(
             # --- Evidence gathering ---
             transcript = ""
             onscreen_text = ""
+            no_video = False
             if evidence_provider is not None:
                 # Evidence isn't Spotify state: dry runs read and write the cache too.
                 cached_ev = db.get_evidence(v.id)
                 if cached_ev is not None and not cached_ev.errors and not refetch:
                     transcript = cached_ev.transcript
                     onscreen_text = cached_ev.onscreen
+                    no_video = cached_ev.provider == NO_VIDEO_PROVIDER
                     evidence_failures = 0
                 else:
                     if cached_ev is not None and cached_ev.errors and not refetch:
                         click.echo(f"    cached evidence had errors, retrying: {cached_ev.errors}")
                     hints = " ".join(filter(None, [v.description, v.track] + (v.artists or [])))
                     click.echo("    gathering evidence…", nl=False)
-                    with tempfile.TemporaryDirectory(prefix="fme-ev-") as tmp:
-                        video_path = download_video(v.url, Path(tmp))
-                        evidence = evidence_provider.gather(video_path, hints)
+                    try:
+                        with tempfile.TemporaryDirectory(prefix="fme-ev-") as tmp:
+                            video_path = download_video(v.url, Path(tmp))
+                            evidence = evidence_provider.gather(video_path, hints)
+                    except NoVideoStreamError:
+                        # Photo slideshow: no video will ever exist, so cache empty evidence
+                        # (no errors, never refetched) and extract from caption/track only.
+                        no_video = True
+                        evidence = Evidence(provider=NO_VIDEO_PROVIDER)
+                        click.echo(f" {_SLIDESHOW_NOTE}")
                     if evidence.errors:
                         # Don't extract from the caption alone: mark the video so the next run retries it.
                         reason = "; ".join(evidence.errors)
@@ -192,10 +202,12 @@ def sync(
                             )
                             break
                         continue
-                    evidence_failures = 0
+                    if not no_video:
+                        evidence_failures = 0
                     transcript = evidence.transcript
                     onscreen_text = evidence.onscreen
-                    click.echo(" done" if (transcript or onscreen_text) else " skipped")
+                    if not no_video:
+                        click.echo(" done" if (transcript or onscreen_text) else " skipped")
                     db.save_evidence(v.id, evidence)
 
             # --- Extraction + resolution ---
@@ -388,6 +400,7 @@ def sync(
                 review=review_items,
                 caption=v.description or "",
                 attached_track=" — ".join(filter(None, [v.track, ", ".join(v.artists or [])])),
+                note=_SLIDESHOW_NOTE if no_video else "",
             ))
 
         except Exception as e:
