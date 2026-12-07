@@ -94,7 +94,7 @@ class Database:
         self._conn.commit()
 
     def save_added(self, video_id: str, track_ids: list[str]) -> None:
-        """Record Spotify track IDs that were added to the playlist."""
+        """Record Spotify track IDs accounted for by a video (newly added or already in the playlist)."""
         for tid in track_ids:
             self._conn.execute(
                 "INSERT OR IGNORE INTO added (spotify_track_id, video_id, added_at) VALUES (?, ?, ?)",
@@ -102,6 +102,10 @@ class Database:
             )
         self._conn.commit()
 
+
+    def added_track_ids(self) -> set[str]:
+        """Every Spotify track ID accounted for by some video."""
+        return {row[0] for row in self._conn.execute("SELECT spotify_track_id FROM added")}
 
     def reset_video(self, video_id: str) -> None:
         """Delete findings and reset status to pending so the video is retried."""
