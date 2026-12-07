@@ -211,3 +211,17 @@ def test_extract_keeps_artist_items_with_empty_title():
     result = extract("d", "", [], llm_fn=_llm_returning(items))
 
     assert [i.kind for i in result.items] == ["artist", "album"]
+
+
+def test_extract_coerces_null_title_and_artist_to_empty_string():
+    """Claude returns "title": null for artist items; that must not fail the whole video."""
+    items = [
+        {"kind": "artist", "artist": "Bebu Silvetti", "title": None,
+         "evidence": [{"source": "transcript", "quote": "x"}], "confidence": 0.9},
+        {"kind": "song", "artist": None, "title": "Hands Tied",
+         "evidence": [{"source": "transcript", "quote": "x"}], "confidence": 0.9},
+    ]
+
+    result = extract("d", "", [], llm_fn=_llm_returning(items))
+
+    assert [(i.artist, i.title) for i in result.items] == [("Bebu Silvetti", ""), ("", "Hands Tied")]

@@ -78,6 +78,12 @@ class ExtractionItem(BaseModel):
     def _coerce_evidence(cls, v: Any) -> Any:
         return v or []
 
+    @field_validator("title", "artist", mode="before")
+    @classmethod
+    def _coerce_null_text(cls, v: Any) -> Any:
+        # The LLM returns null for the title of artist items (and sometimes the artist).
+        return "" if v is None else v
+
 
 class ExtractionResult(BaseModel):
     video_type: str
