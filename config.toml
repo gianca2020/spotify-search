@@ -20,8 +20,10 @@ min_match_score = 0.85
 review_floor = 0.70
 
 [evidence]
-provider = "groq"    # groq | gemini | off
-max_frames = 3
+provider = "agy"     # agy | off
+timeout_s = 180      # per-video limit for the agy call
+# model = ""         # optional: passed as --model to agy
+# command = "agy"    # optional: path to the agy binary if it's not on PATH
 
 [llm]
 model = "sonnet"

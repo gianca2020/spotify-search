@@ -12,6 +12,17 @@ from fme.tiktok import VideoMeta
 from fme.report import TrackAdded
 
 
+@pytest.fixture(autouse=True)
+def _fake_evidence_provider():
+    """Never run the real agy or download anything; tests override as needed."""
+    from fme.evidence import Evidence
+
+    fake = MagicMock()
+    fake.return_value.gather.return_value = Evidence(provider="agy")
+    with patch("fme.cli.AgyProvider", fake), patch("fme.cli.download_video"):
+        yield fake
+
+
 def _make_videos(n: int) -> list[VideoMeta]:
     return [
         VideoMeta(
@@ -152,31 +163,16 @@ def test_sync_refetch_flag_skips_evidence_cache():
     runner = CliRunner()
     videos = _make_videos(1)
 
-    mock_spotify = MagicMock()
-    mock_spotify.get_or_create_playlist.return_value = ("pl_id", False)
-    mock_spotify.playlist_track_ids.return_value = set()
-    mock_spotify.search_tracks.return_value = []
-
     with patch("fme.cli.fetch_collection", return_value=videos), \
          patch("fme.cli.Database") as MockDB, \
-         patch("fme.cli.SpotifyClient") as MockSpotify, \
-         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake", "GROQ_API_KEY": "fake"}):
+         patch("fme.cli.AgyProvider") as MockProvider:
         db_mock = MockDB.return_value
         db_mock.unseen_videos.return_value = [videos[0].id]
-        # get_evidence returns something cached
         from fme.evidence import Evidence
-        db_mock.get_evidence.return_value = Evidence(transcript="cached", provider="groq")
-        MockSpotify.from_auth.return_value = mock_spotify
+        db_mock.get_evidence.return_value = Evidence(transcript="cached", provider="agy")
+        MockProvider.return_value.gather.return_value = Evidence(transcript="fresh", provider="agy")
+        result = runner.invoke(main, ["sync", "--dry-run", "--refetch"])
 
-        with patch("fme.cli.download_video") as mock_dl, \
-             patch("fme.cli.GroqProvider") as MockProvider:
-            mock_dl.return_value = MagicMock()
-            MockProvider.return_value.gather.return_value = Evidence(
-                transcript="fresh", provider="groq"
-            )
-            result = runner.invoke(main, ["sync", "--dry-run", "--refetch"])
-
-    # With --refetch and GROQ_API_KEY set, provider.gather should be called
     assert result.exit_code == 0, result.output
     MockProvider.return_value.gather.assert_called_once()
 
@@ -206,7 +202,7 @@ def test_sync_video_error_does_not_stop_run():
          patch("fme.cli.SpotifyClient") as MockSpotify, \
          patch("fme.cli.extract", side_effect=boom_on_second), \
          patch("fme.cli.load_dotenv"), \
-         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": ""}):
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id"}):
         MockSpotify.from_auth.return_value = mock_spotify
         result = runner.invoke(main, ["sync"])
 
@@ -217,49 +213,6 @@ def test_sync_video_error_does_not_stop_run():
     assert rows[videos[1].id] == "error", f"expected error, got {rows.get(videos[1].id)}"
     assert rows[videos[0].id] != "error"
     assert rows[videos[2].id] != "error"
-
-
-def test_sync_uses_gemini_provider_when_configured():
-    """When provider=gemini in config, GeminiVideoProvider is used instead of Groq."""
-    runner = CliRunner()
-    videos = _make_videos(1)
-
-    mock_spotify = MagicMock()
-    mock_spotify.get_or_create_playlist.return_value = ("pl_id", False)
-    mock_spotify.playlist_track_ids.return_value = set()
-    mock_spotify.search_tracks.return_value = []
-
-    from fme.evidence import Evidence
-    gemini_evidence = Evidence(transcript="gemini says hi", provider="gemini")
-
-    with patch("fme.cli.fetch_collection", return_value=videos), \
-         patch("fme.cli.Database") as MockDB, \
-         patch("fme.cli.SpotifyClient") as MockSpotify, \
-         patch("fme.cli.GeminiVideoProvider") as MockGemini, \
-         patch("fme.cli.GroqProvider") as MockGroq, \
-         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake", "GEMINI_API_KEY": "gkey",
-                                    "GROQ_API_KEY": ""}):
-        db_mock = MockDB.return_value
-        db_mock.unseen_videos.return_value = [videos[0].id]
-        db_mock.get_evidence.return_value = None
-        MockSpotify.from_auth.return_value = mock_spotify
-        MockGemini.return_value.gather.return_value = gemini_evidence
-
-        with patch("fme.cli.download_video"), \
-             patch("fme.cli._load_config") as mock_cfg:
-            mock_cfg.return_value = {
-                "tiktok": {"collection_url": "http://x"},
-                "spotify": {"playlist_name": "test", "public": False},
-                "evidence": {"provider": "gemini", "max_frames": 5},
-                "llm": {"model": "sonnet", "timeout_s": 60},
-                "review": {"min_match_score": 0.85, "review_floor": 0.70},
-                "rules": {},
-            }
-            result = runner.invoke(main, ["sync", "--dry-run"])
-
-    assert result.exit_code == 0, result.output
-    MockGemini.assert_called_once()
-    MockGroq.assert_not_called()
 
 
 def test_eval_with_evidence_passes_transcript_to_extract():
@@ -369,7 +322,7 @@ def test_sync_album_query_adds_two_tracks():
          patch("fme.cli.extract", return_value=extract_result), \
          patch("fme.cli.find_collection_match", return_value=cm), \
          patch("fme.cli.write_report") as mock_write_report, \
-         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}):
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id"}):
         MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
         MockSpotify.from_auth.return_value = mock_spotify
         result = runner.invoke(main, ["sync"])
@@ -423,7 +376,7 @@ def test_sync_collection_low_confidence_routes_to_review():
          patch("fme.cli.extract", return_value=extract_result), \
          patch("fme.cli.find_collection_match", return_value=cm), \
          patch("fme.cli.write_report") as mock_write_report, \
-         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}):
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id"}):
         MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
         MockSpotify.from_auth.return_value = mock_spotify
         result = runner.invoke(main, ["sync"])
@@ -474,7 +427,7 @@ def test_sync_collection_no_tracks_routes_to_review():
          patch("fme.cli.extract", return_value=extract_result), \
          patch("fme.cli.find_collection_match", return_value=cm), \
          patch("fme.cli.write_report") as mock_write_report, \
-         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}):
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id"}):
         MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
         MockSpotify.from_auth.return_value = mock_spotify
         result = runner.invoke(main, ["sync"])
@@ -515,7 +468,7 @@ def test_sync_collection_no_match_routes_to_review():
          patch("fme.cli.extract", return_value=extract_result), \
          patch("fme.cli.find_collection_match", return_value=None), \
          patch("fme.cli.write_report") as mock_write_report, \
-         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}):
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id"}):
         MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
         MockSpotify.from_auth.return_value = mock_spotify
         result = runner.invoke(main, ["sync"])
@@ -567,7 +520,7 @@ def test_sync_collection_skips_track_already_in_playlist():
          patch("fme.cli.extract", return_value=extract_result), \
          patch("fme.cli.find_collection_match", return_value=cm), \
          patch("fme.cli.write_report"), \
-         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}):
+         patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id"}):
         MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
         MockSpotify.from_auth.return_value = mock_spotify
         result = runner.invoke(main, ["sync"])
@@ -601,7 +554,7 @@ def _song_result(title: str = "Omaha", artist: str = "Moby Grape") -> Extraction
 _Ev = _EvItem
 
 
-def _write_cfg(tmp_path, *, playlist_id: str = "PL_CFG", provider: str = "groq") -> str:
+def _write_cfg(tmp_path, *, playlist_id: str = "PL_CFG", provider: str = "agy") -> str:
     id_line = f'playlist_id = "{playlist_id}"' if playlist_id else ""
     path = tmp_path / "config.toml"
     path.write_text(
@@ -645,7 +598,7 @@ def _sync(tmp_path, monkeypatch, *, args=(), videos=None, db=None, spotify=None,
             {"side_effect": match} if isinstance(match, list) else {"return_value": match}
         )),
         patch("fme.cli.load_dotenv"),
-        patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake", "GROQ_API_KEY": "", **(env or {})}),
+        patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake", **(env or {})}),
     ]
     mocks = [p.start() for p in patches]
     try:
@@ -758,12 +711,10 @@ def _evidence_run(tmp_path, monkeypatch, *, cached, args=()):
     db.mark_seen(videos[0])
     if cached is not None:
         db.save_evidence(videos[0].id, cached)
-    fresh = Evidence(transcript="fresh", provider="groq")
-    with patch("fme.cli.GroqProvider") as MockProv, patch("fme.cli.download_video"):
+    fresh = Evidence(transcript="fresh", provider="agy")
+    with patch("fme.cli.AgyProvider") as MockProv:
         MockProv.return_value.gather.return_value = fresh
-        result, db, _ = _sync(
-            tmp_path, monkeypatch, db=db, videos=videos, args=args, env={"GROQ_API_KEY": "k"},
-        )
+        result, db, _ = _sync(tmp_path, monkeypatch, db=db, videos=videos, args=args)
     return result, db, MockProv.return_value.gather
 
 
@@ -776,7 +727,7 @@ def test_dry_run_writes_evidence_cache(tmp_path, monkeypatch):
 
 
 def test_dry_run_reads_evidence_cache(tmp_path, monkeypatch):
-    cached = Evidence(transcript="cached", provider="groq")
+    cached = Evidence(transcript="cached", provider="agy")
 
     result, _, gather = _evidence_run(tmp_path, monkeypatch, cached=cached, args=["--dry-run"])
 
@@ -785,7 +736,7 @@ def test_dry_run_reads_evidence_cache(tmp_path, monkeypatch):
 
 
 def test_cached_evidence_with_errors_is_refetched(tmp_path, monkeypatch):
-    cached = Evidence(transcript="", provider="groq", errors=["frames failed"])
+    cached = Evidence(transcript="", provider="agy", errors=["agy timed out"])
 
     result, db, gather = _evidence_run(tmp_path, monkeypatch, cached=cached, args=["--dry-run"])
 
@@ -911,3 +862,105 @@ def test_sync_dry_run_does_not_read_playlist_names(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     sp.playlist_tracks.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Step 4: evidence failures
+# ---------------------------------------------------------------------------
+
+def _bad(msg: str = "agy exited 1: quota exhausted") -> Evidence:
+    return Evidence(provider="agy", errors=[msg])
+
+
+def _good() -> Evidence:
+    return Evidence(provider="agy", transcript="Moby Grape, Omaha")
+
+
+def _evidence_sequence(tmp_path, monkeypatch, evidences, *, n_videos=None, args=(), db=None):
+    """Run sync where each gather() call returns the next Evidence in `evidences`."""
+    videos = _make_videos(n_videos or len(evidences))
+    for v in videos:
+        v.description = "Moby Grape, Omaha"
+    extract_fn = MagicMock(side_effect=lambda **kw: _song_result())
+    db = db if db is not None else Database(":memory:")
+    with patch("fme.cli.AgyProvider") as MockProv:
+        MockProv.return_value.gather.side_effect = list(evidences)
+        result, db, sp = _sync(
+            tmp_path, monkeypatch, videos=videos, db=db, args=args, extract_fn=extract_fn,
+        )
+    return result, db, sp, extract_fn, MockProv.return_value.gather
+
+
+def test_evidence_failure_marks_video_error_and_skips_extraction(tmp_path, monkeypatch):
+    result, db, sp, extract_fn, _ = _evidence_sequence(tmp_path, monkeypatch, [_bad()])
+
+    assert result.exit_code == 0, result.output
+    extract_fn.assert_not_called()
+    sp.add_tracks.assert_not_called()
+    status, error = db._conn.execute("SELECT status, error FROM videos").fetchone()
+    assert status == "error" and "quota exhausted" in error
+    assert db.get_evidence("vid000") is None  # failures are not cached
+    text = _report_text(tmp_path)
+    assert "## Errors" in text and "quota exhausted" in text
+
+
+def test_video_with_failed_evidence_is_retried_on_next_run(tmp_path, monkeypatch):
+    db = Database(":memory:")
+    _evidence_sequence(tmp_path, monkeypatch, [_bad()], db=db)
+
+    result, db, _, extract_fn, _ = _evidence_sequence(tmp_path, monkeypatch, [_good()], db=db)
+
+    assert result.exit_code == 0, result.output
+    extract_fn.assert_called_once()
+    assert db._conn.execute("SELECT status FROM videos").fetchone()[0] != "error"
+
+
+def test_three_evidence_failures_in_a_row_stop_the_run(tmp_path, monkeypatch):
+    result, db, _, extract_fn, gather = _evidence_sequence(
+        tmp_path, monkeypatch, [_bad(), _bad(), _bad()], n_videos=5,
+    )
+
+    assert result.exit_code != 0
+    assert "3" in result.output and "quota" in result.output.lower()
+    assert gather.call_count == 3
+    extract_fn.assert_not_called()
+    rows = dict(db._conn.execute("SELECT id, status FROM videos").fetchall())
+    assert rows == {"vid000": "error", "vid001": "error", "vid002": "error"}  # vid003/4 untouched
+    assert "## Errors" in _report_text(tmp_path)  # what happened so far is still reported
+
+
+def test_a_successful_video_resets_the_failure_count(tmp_path, monkeypatch):
+    seq = [_bad(), _bad(), _good(), _bad(), _bad()]
+
+    result, _, _, _, gather = _evidence_sequence(tmp_path, monkeypatch, seq)
+
+    assert result.exit_code == 0, result.output
+    assert gather.call_count == 5
+
+
+def test_dry_run_also_stops_after_three_evidence_failures(tmp_path, monkeypatch):
+    result, db, _, _, gather = _evidence_sequence(
+        tmp_path, monkeypatch, [_bad(), _bad(), _bad()], n_videos=5, args=["--dry-run"],
+    )
+
+    assert result.exit_code != 0
+    assert gather.call_count == 3
+    assert db._conn.execute("SELECT COUNT(*) FROM videos").fetchone()[0] == 0
+
+
+def test_unknown_evidence_provider_is_an_error(tmp_path, monkeypatch):
+    cfg = _write_cfg(tmp_path, provider="groq")
+
+    result, _, _ = _sync(tmp_path, monkeypatch, cfg_path=cfg)
+
+    assert result.exit_code != 0
+    assert "groq" in result.output
+
+
+def test_provider_off_extracts_from_caption_without_running_agy(tmp_path, monkeypatch, _fake_evidence_provider):
+    cfg = _write_cfg(tmp_path, provider="off")
+
+    result, _, _ = _sync(tmp_path, monkeypatch, cfg_path=cfg)
+
+    assert result.exit_code == 0, result.output
+    _fake_evidence_provider.assert_not_called()

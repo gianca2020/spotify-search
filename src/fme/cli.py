@@ -8,7 +8,7 @@ import httpx
 from dotenv import load_dotenv
 
 from fme.db import Database
-from fme.evidence import GroqProvider, GeminiVideoProvider, download_video
+from fme.evidence import AgyProvider, download_video
 from fme.extract import extract
 from fme.match import find_match, find_collection_match
 from fme.rules import resolve
@@ -19,6 +19,7 @@ from fme.verify import evidence_verified, quote_verified
 
 _DB_PATH = "data/fme.db"
 _DEFAULT_CONFIG = "config.toml"
+_MAX_EVIDENCE_FAILURES = 3
 
 
 def _evidence_lines(evidence: list, texts: dict[str, str]) -> list[EvidenceLine]:
@@ -65,6 +66,13 @@ def sync(
     collection_url: str = cfg["tiktok"]["collection_url"]
     llm_model: str = cfg.get("llm", {}).get("model", "sonnet")
     timeout_s: int = cfg.get("llm", {}).get("timeout_s", 60)
+
+    ev_cfg: dict = cfg.get("evidence", {})
+    provider_name: str = ev_cfg.get("provider", "agy")
+    if provider_name not in ("agy", "off"):
+        raise click.ClickException(
+            f"Unknown evidence provider {provider_name!r} in config.toml. Use \"agy\" or \"off\"."
+        )
 
     videos = fetch_collection(collection_url)
 
@@ -125,23 +133,21 @@ def sync(
         except SpotifyQuotaError as e:
             raise click.ClickException(str(e)) from e
 
-    provider_name: str = cfg.get("evidence", {}).get("provider", "groq")
-    max_frames: int = cfg.get("evidence", {}).get("max_frames", 5)
     min_match_score: float = cfg.get("review", {}).get("min_match_score", 0.85)
     review_floor: float = cfg.get("review", {}).get("review_floor", 0.70)
 
-    # Build the evidence provider once (None when key is absent or provider=off)
+    # None when provider = "off": extraction then uses caption and attached track only.
     evidence_provider = None
-    if provider_name == "groq":
-        groq_key = os.environ.get("GROQ_API_KEY", "")
-        if groq_key:
-            evidence_provider = GroqProvider(api_key=groq_key, max_frames=max_frames)
-    elif provider_name == "gemini":
-        gemini_key = os.environ.get("GEMINI_API_KEY", "")
-        if gemini_key:
-            evidence_provider = GeminiVideoProvider(api_key=gemini_key)
+    if provider_name == "agy":
+        evidence_provider = AgyProvider(
+            command=ev_cfg.get("command", "agy"),
+            model=ev_cfg.get("model") or None,
+            timeout_s=ev_cfg.get("timeout_s", 180),
+        )
 
     video_reports: list[VideoReport] = []
+    evidence_failures = 0  # consecutive videos whose evidence gathering failed
+    abort_message = ""
 
     for v in unseen:
         click.echo(f"\n  {v.id}  {v.url}")
@@ -159,6 +165,7 @@ def sync(
                 if cached_ev is not None and not cached_ev.errors and not refetch:
                     transcript = cached_ev.transcript
                     onscreen_text = cached_ev.onscreen
+                    evidence_failures = 0
                 else:
                     if cached_ev is not None and cached_ev.errors and not refetch:
                         click.echo(f"    cached evidence had errors, retrying: {cached_ev.errors}")
@@ -167,11 +174,28 @@ def sync(
                     with tempfile.TemporaryDirectory(prefix="fme-ev-") as tmp:
                         video_path = download_video(v.url, Path(tmp))
                         evidence = evidence_provider.gather(video_path, hints)
+                    if evidence.errors:
+                        # Don't extract from the caption alone: mark the video so the next run retries it.
+                        reason = "; ".join(evidence.errors)
+                        click.echo(f" failed: {reason}")
+                        evidence_failures += 1
+                        if not dry_run:
+                            db.update_status(v.id, "error", f"evidence: {reason}")
+                            video_reports.append(VideoReport(
+                                video_id=v.id, url=v.url, status="error", error=f"evidence: {reason}",
+                            ))
+                        if evidence_failures >= _MAX_EVIDENCE_FAILURES:
+                            abort_message = (
+                                f"Stopped: evidence failed for {evidence_failures} videos in a row "
+                                f"(last error: {reason}). Likely the Antigravity quota (check `agy usage`) "
+                                "or a login problem. Failed videos are marked error and retry on the next run."
+                            )
+                            break
+                        continue
+                    evidence_failures = 0
                     transcript = evidence.transcript
                     onscreen_text = evidence.onscreen
                     click.echo(" done" if (transcript or onscreen_text) else " skipped")
-                    for err in evidence.errors:
-                        click.echo(f"    evidence error: {err}")
                     db.save_evidence(v.id, evidence)
 
             # --- Extraction + resolution ---
@@ -393,6 +417,9 @@ def sync(
         report_path = Path(f"reports/{date.today().isoformat()}.md")
         write_report(video_reports, report_path, unaccounted=unaccounted)
         click.echo(f"\nReport written to {report_path}")
+
+    if abort_message:
+        raise click.ClickException(abort_message)
 
 
 @main.command("spotify-check")

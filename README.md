@@ -11,7 +11,7 @@ That's it. It reads your TikTok "For my ears" collection, figures out what song 
 ## How it works
 
 1. **Fetch** — pull the TikTok collection (via yt-dlp, no login required)
-2. **Evidence** — for each new video: download audio → Groq transcription, sample frames → Groq vision for on-screen text
+2. **Evidence** — for each new video: download it once, then the Antigravity CLI (`agy`, on your Google AI Pro login) watches the whole video and returns the creator's speech plus all on-screen text. Evidence is cached in SQLite (a dry run fills the cache; the real run reuses it). If it fails for a video, that video is marked `error` and retried next run; three failures in a row stop the run
 3. **Extract** — one Claude call per video produces structured JSON (song/album/artist + where it found the evidence)
 4. **Resolve** — apply rules from `config.toml` (how to handle albums, artists, covers)
 5. **Match** — Spotify search + fuzzy scoring; unconfident matches go to the review section of the report
@@ -19,13 +19,13 @@ That's it. It reads your TikTok "For my ears" collection, figures out what song 
 
 ## Setup
 
-**Requirements:** Python 3.11+, ffmpeg, Claude Code (Pro/Max subscription)
+**Requirements:** Python 3.11+, Claude Code (Pro/Max subscription), the Antigravity CLI `agy` signed in with a Google AI subscription (`curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run `agy` once to log in)
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e .
 cp .env.example .env
-# fill in GROQ_API_KEY and SPOTIFY_CLIENT_ID in .env
+# fill in SPOTIFY_CLIENT_ID in .env
 ```
 
 First run will open a browser for Spotify OAuth (PKCE). The token is cached in `token_cache.json`.
@@ -50,8 +50,10 @@ artist = "top_track"  # top_track | review | skip
 cover  = "original"   # original | skip
 
 [evidence]
-provider = "groq"     # groq | gemini | off
-max_frames = 3
+provider = "agy"      # agy | off (off = caption and attached track only)
+timeout_s = 180       # per-video limit for the agy call
+# model = ""          # optional --model for agy
+# command = "agy"     # optional path to agy if it isn't on PATH
 
 [llm]
 model = "sonnet"
