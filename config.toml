@@ -3,6 +3,7 @@ collection_url = "https://www.tiktok.com/@giancarloforero2/collection/For-my-ear
 
 [spotify]
 playlist_name = "for my ears"
+playlist_id = "59KMOQHYAHR2hGjVBZGnfY"   # used directly when set; never looked up by name
 public = false
 market = "US"           # ISO 3166-1 alpha-2 country code for track availability
 

@@ -4,6 +4,7 @@ from datetime import date
 from pathlib import Path
 
 import click
+import httpx
 from dotenv import load_dotenv
 
 from fme.db import Database
@@ -90,10 +91,28 @@ def sync(
             )
         try:
             spotify_client = SpotifyClient.from_auth(client_id)
-            playlist_name: str = cfg["spotify"]["playlist_name"]
-            public: bool = cfg["spotify"].get("public", False)
-            playlist_id, playlist_is_new = spotify_client.get_or_create_playlist(playlist_name, public)
-            existing_track_ids = spotify_client.playlist_track_ids(playlist_id)
+            configured_id: str = cfg["spotify"].get("playlist_id", "")
+            if configured_id:
+                # Never create or look up by name when an ID is configured.
+                playlist_id = configured_id
+                try:
+                    existing_track_ids = spotify_client.playlist_track_ids(playlist_id)
+                except httpx.HTTPStatusError as e:
+                    if e.response.status_code == 404:
+                        raise click.ClickException(
+                            f"Playlist {playlist_id} (spotify.playlist_id) was not found. "
+                            "Check config.toml; no playlist was created."
+                        ) from e
+                    raise
+            else:
+                playlist_name: str = cfg["spotify"]["playlist_name"]
+                public: bool = cfg["spotify"].get("public", False)
+                playlist_id, playlist_is_new = spotify_client.get_or_create_playlist(playlist_name, public)
+                click.echo(
+                    f"Resolved playlist '{playlist_name}' by name: {playlist_id}\n"
+                    f'Set playlist_id = "{playlist_id}" under [spotify] in config.toml to pin it.'
+                )
+                existing_track_ids = spotify_client.playlist_track_ids(playlist_id)
         except SpotifyQuotaError as e:
             raise click.ClickException(str(e)) from e
 
@@ -126,13 +145,14 @@ def sync(
             transcript = ""
             onscreen_text = ""
             if evidence_provider is not None:
-                cached_ev = None if dry_run else db.get_evidence(v.id)
-                if cached_ev is not None and not refetch:
+                # Evidence isn't Spotify state: dry runs read and write the cache too.
+                cached_ev = db.get_evidence(v.id)
+                if cached_ev is not None and not cached_ev.errors and not refetch:
                     transcript = cached_ev.transcript
                     onscreen_text = cached_ev.onscreen
-                    for err in cached_ev.errors:
-                        click.echo(f"    evidence cached error: {err}")
                 else:
+                    if cached_ev is not None and cached_ev.errors and not refetch:
+                        click.echo(f"    cached evidence had errors, retrying: {cached_ev.errors}")
                     hints = " ".join(filter(None, [v.description, v.track] + (v.artists or [])))
                     click.echo("    gathering evidence…", nl=False)
                     with tempfile.TemporaryDirectory(prefix="fme-ev-") as tmp:
@@ -143,8 +163,7 @@ def sync(
                     click.echo(" done" if (transcript or onscreen_text) else " skipped")
                     for err in evidence.errors:
                         click.echo(f"    evidence error: {err}")
-                    if not dry_run:
-                        db.save_evidence(v.id, evidence)
+                    db.save_evidence(v.id, evidence)
 
             # --- Extraction + resolution ---
             result = extract(
@@ -174,6 +193,9 @@ def sync(
 
             if dry_run:
                 continue
+
+            # Record what was extracted before touching Spotify.
+            db.save_findings(v.id, result.items)
 
             # --- Spotify matching ---
 
@@ -273,12 +295,10 @@ def sync(
 
             if matched_ids:
                 spotify_client.add_tracks(playlist_id, matched_ids, playlist_is_new=playlist_is_new)
+                # Record immediately: a crash after this point must not lose the tracks.
+                db.save_added(v.id, matched_ids)
                 playlist_is_new = False
                 click.echo(f"    added {len(matched_ids)} track(s) to Spotify")
-
-            # Persist findings
-            db.save_findings(v.id, result.items)
-            db.save_added(v.id, matched_ids)
 
             # Status rules (F10 fix)
             if result.video_type == "not_music_rec":
@@ -309,6 +329,9 @@ def sync(
             click.echo(traceback.format_exc())
             if not dry_run:
                 db.update_status(v.id, "error", str(e))
+                video_reports.append(VideoReport(
+                    video_id=v.id, url=v.url, status="error", error=str(e),
+                ))
 
     if not dry_run and video_reports:
         os.makedirs("reports", exist_ok=True)

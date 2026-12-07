@@ -63,6 +63,13 @@ class SpotifyAuth:
             return self._refresh(cache["refresh_token"])
         return self.authenticate()
 
+    def force_refresh(self) -> str:
+        """Fetch a new access token now, ignoring the cached expiry (e.g. after a 401)."""
+        cache = self._load_cache()
+        if cache and cache.get("refresh_token"):
+            return self._refresh(cache["refresh_token"])
+        return self.authenticate()
+
     def authenticate(self) -> str:
         """Run the PKCE flow in the browser and return the access token."""
         verifier, challenge = _pkce_pair()
@@ -140,8 +147,10 @@ class SpotifyClient:
         token_cache_path: str = "token_cache.json",
         *,
         _http: httpx.Client | None = None,
+        _auth: SpotifyAuth | None = None,
     ) -> None:
         self._client_id = client_id
+        self._auth = _auth
         self._cache_path = token_cache_path
         self._access_token = access_token
         self._http = _http or httpx.Client(
@@ -154,12 +163,19 @@ class SpotifyClient:
     def from_auth(cls, client_id: str, cache_path: str = "token_cache.json") -> "SpotifyClient":
         auth = SpotifyAuth(client_id, cache_path)
         token = auth.token()
-        return cls(client_id=client_id, access_token=token, token_cache_path=cache_path)
+        return cls(client_id=client_id, access_token=token, token_cache_path=cache_path, _auth=auth)
 
     def _request(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+        refreshed = False
         for _ in range(3):
             fn = getattr(self._http, method)
             resp: httpx.Response = fn(url, **kwargs)
+            if resp.status_code == 401 and self._auth is not None and not refreshed:
+                # Access tokens last 1 h; a full run can outlive one. Refresh once and retry.
+                refreshed = True
+                self._access_token = self._auth.force_refresh()
+                self._http.headers["Authorization"] = f"Bearer {self._access_token}"
+                continue
             if resp.status_code == 429:
                 try:
                     reason = resp.json().get("error", {}).get("reason", "")

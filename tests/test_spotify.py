@@ -495,3 +495,58 @@ def _build_http(
     mock.__enter__ = lambda s: s
     mock.__exit__ = MagicMock(return_value=False)
     return mock
+
+
+# ---------------------------------------------------------------------------
+# 401 → token refresh
+# ---------------------------------------------------------------------------
+
+class _FakeAuth:
+    def __init__(self, new_token: str = "fresh-token") -> None:
+        self.new_token = new_token
+        self.refresh_calls = 0
+
+    def force_refresh(self) -> str:
+        self.refresh_calls += 1
+        return self.new_token
+
+
+def _client_with_auth(get_responses: list[httpx.Response], auth) -> SpotifyClient:
+    mock_http = MagicMock(spec=httpx.Client)
+    mock_http.headers = {"Authorization": "Bearer fake-token"}
+    mock_http.get.side_effect = get_responses
+    return SpotifyClient(
+        client_id="test-id", access_token="fake-token", _http=mock_http, _auth=auth
+    )
+
+
+def test_request_refreshes_token_on_401_and_retries():
+    auth = _FakeAuth()
+    client = _client_with_auth(
+        [_resp("GET", 401, {"error": {"message": "expired"}}), _resp("GET", 200, {"ok": True})],
+        auth,
+    )
+
+    assert client._get("/me") == {"ok": True}
+    assert auth.refresh_calls == 1
+    assert client._http.get.call_count == 2
+    assert client._http.headers["Authorization"] == "Bearer fresh-token"
+
+
+def test_request_raises_when_401_persists_after_refresh():
+    auth = _FakeAuth()
+    client = _client_with_auth(
+        [_resp("GET", 401, {}), _resp("GET", 401, {}), _resp("GET", 200, {})], auth
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client._get("/me")
+    assert auth.refresh_calls == 1
+    assert client._http.get.call_count == 2
+
+
+def test_request_401_without_auth_raises():
+    client = _client_with_auth([_resp("GET", 401, {})], None)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client._get("/me")

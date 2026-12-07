@@ -165,6 +165,13 @@ def extract(
     raw = llm_fn(prompt)
     result = parse_llm_response(raw)
 
+    # Drop songs that are really the creator's own audio ("original sound" etc.).
+    # Not is_creator_audio(): it returns True for an empty title, which artist items have.
+    result.items = [
+        i for i in result.items
+        if not (i.kind == "song" and any(p in i.title.lower() for p in _CREATOR_AUDIO_PHRASES))
+    ]
+
     # Drop low-confidence items (keep those with no evidence only if confidence is reasonable)
     result.items = [i for i in result.items if i.confidence >= min_confidence and i.evidence]
 
