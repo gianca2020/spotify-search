@@ -569,3 +569,216 @@ def test_sync_collection_skips_track_already_in_playlist():
 
     assert result.exit_code == 0, result.output
     mock_spotify.add_tracks.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Step 2: run reliability
+# ---------------------------------------------------------------------------
+
+import httpx
+
+from fme.evidence import Evidence
+from fme.extract import ExtractionItem, ExtractionResult
+from fme.extract import EvidenceItem as _EvItem
+from fme.match import MatchResult
+
+
+def _song_result(title: str = "Omaha", artist: str = "Moby Grape") -> ExtractionResult:
+    return ExtractionResult(
+        video_type="song_feature",
+        items=[ExtractionItem(
+            kind="song", artist=artist, title=title, confidence=0.9,
+            evidence=[_Ev(source="transcript", quote=f"{artist}, {title}")],
+        )],
+    )
+
+
+_Ev = _EvItem
+
+
+def _write_cfg(tmp_path, *, playlist_id: str = "PL_CFG", provider: str = "groq") -> str:
+    id_line = f'playlist_id = "{playlist_id}"' if playlist_id else ""
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[tiktok]\ncollection_url = "http://x"\n'
+        f'[spotify]\nplaylist_name = "for my ears"\n{id_line}\n'
+        f'[evidence]\nprovider = "{provider}"\n'
+        '[review]\nmin_match_score = 0.85\nreview_floor = 0.70\n'
+    )
+    return str(path)
+
+
+def _spotify(**overrides) -> MagicMock:
+    sp = MagicMock()
+    sp.get_or_create_playlist.return_value = ("PL_BY_NAME", False)
+    sp.playlist_track_ids.return_value = set()
+    for k, v in overrides.items():
+        setattr(sp, k, v)
+    return sp
+
+
+def _http_404() -> httpx.HTTPStatusError:
+    req = httpx.Request("GET", "https://api.spotify.com/v1/playlists/x/items")
+    return httpx.HTTPStatusError("404", request=req, response=httpx.Response(404, request=req))
+
+
+def _sync(tmp_path, monkeypatch, *, args=(), videos=None, db=None, spotify=None,
+          extract_fn=None, match=None, cfg_path=None, env=None):
+    monkeypatch.chdir(tmp_path)
+    videos = videos if videos is not None else _make_videos(1)
+    db = db if db is not None else Database(":memory:")
+    spotify = spotify if spotify is not None else _spotify()
+    cfg_path = cfg_path or _write_cfg(tmp_path)
+    patches = [
+        patch("fme.cli.fetch_collection", return_value=videos),
+        patch("fme.cli.Database", return_value=db),
+        patch("fme.cli.SpotifyClient"),
+        patch("fme.cli.extract", side_effect=extract_fn or (lambda **kw: _song_result())),
+        patch("fme.cli.find_match", return_value=match),
+        patch("fme.cli.load_dotenv"),
+        patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake", "GROQ_API_KEY": "", **(env or {})}),
+    ]
+    mocks = [p.start() for p in patches]
+    try:
+        mocks[2].from_auth.return_value = spotify
+        result = CliRunner().invoke(main, ["sync", "--config", cfg_path, *args])
+    finally:
+        for p in patches:
+            p.stop()
+    return result, db, spotify
+
+
+# --- 2a: playlist id from config -------------------------------------------
+
+def test_sync_uses_configured_playlist_id_and_never_looks_up_by_name(tmp_path, monkeypatch):
+    result, _, sp = _sync(tmp_path, monkeypatch)
+
+    assert result.exit_code == 0, result.output
+    sp.get_or_create_playlist.assert_not_called()
+    sp.playlist_track_ids.assert_called_once_with("PL_CFG")
+
+
+def test_sync_configured_playlist_404_raises_and_never_creates(tmp_path, monkeypatch):
+    sp = _spotify()
+    sp.playlist_track_ids.side_effect = _http_404()
+
+    result, _, sp = _sync(tmp_path, monkeypatch, spotify=sp)
+
+    assert result.exit_code != 0
+    assert "PL_CFG" in result.output
+    sp.get_or_create_playlist.assert_not_called()
+    sp.add_tracks.assert_not_called()
+
+
+def test_sync_without_playlist_id_falls_back_to_name_and_prints_id(tmp_path, monkeypatch):
+    cfg = _write_cfg(tmp_path, playlist_id="")
+
+    result, _, sp = _sync(tmp_path, monkeypatch, cfg_path=cfg)
+
+    assert result.exit_code == 0, result.output
+    sp.get_or_create_playlist.assert_called_once()
+    assert "PL_BY_NAME" in result.output
+    assert "playlist_id" in result.output
+
+
+# --- 2b: record around every Spotify write ---------------------------------
+
+def test_sync_saves_findings_before_adding_and_added_right_after(tmp_path, monkeypatch):
+    order: list[str] = []
+    db = Database(":memory:")
+    orig_findings, orig_added = db.save_findings, db.save_added
+    db.save_findings = lambda *a, **k: (order.append("findings"), orig_findings(*a, **k))[1]
+    db.save_added = lambda *a, **k: (order.append("saved_added"), orig_added(*a, **k))[1]
+    sp = _spotify()
+    sp.add_tracks.side_effect = lambda *a, **k: order.append("add_tracks")
+
+    result, _, _ = _sync(
+        tmp_path, monkeypatch, db=db, spotify=sp,
+        match=MatchResult(track_id="t1", score=0.97, candidate_name="Omaha", candidate_artist="Moby Grape"),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert order == ["findings", "add_tracks", "saved_added"]
+
+
+def test_sync_records_added_even_if_later_step_crashes(tmp_path, monkeypatch):
+    """The 0753de1 bug: a crash after add_tracks must not lose the record."""
+    db = Database(":memory:")
+    db.update_status = MagicMock(side_effect=RuntimeError("boom after add"))
+
+    result, _, sp = _sync(
+        tmp_path, monkeypatch, db=db,
+        match=MatchResult(track_id="t1", score=0.97, candidate_name="Omaha", candidate_artist="Moby Grape"),
+    )
+
+    sp.add_tracks.assert_called_once()
+    assert db._conn.execute("SELECT spotify_track_id FROM added").fetchall() == [("t1",)]
+    assert db._conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 1
+
+
+def test_sync_error_video_appears_in_report_errors_section(tmp_path, monkeypatch):
+    def boom(**kw):
+        raise RuntimeError("simulated crash")
+
+    result, _, _ = _sync(tmp_path, monkeypatch, extract_fn=boom)
+
+    assert result.exit_code == 0, result.output
+    reports = list((tmp_path / "reports").glob("*.md"))
+    assert len(reports) == 1
+    text = reports[0].read_text()
+    assert "## Errors" in text
+    assert "simulated crash" in text
+
+
+def test_sync_retry_does_not_duplicate_findings(tmp_path, monkeypatch):
+    db = Database(":memory:")
+    real_update = db.update_status
+    db.update_status = MagicMock(side_effect=RuntimeError("crash after findings saved"))
+    _sync(tmp_path, monkeypatch, db=db)  # leaves the video pending, findings stored
+    db.update_status = real_update
+    _sync(tmp_path, monkeypatch, db=db)  # retry processes it again
+
+    assert db._conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 1
+
+
+# --- 2e / 2f: evidence cache -----------------------------------------------
+
+def _evidence_run(tmp_path, monkeypatch, *, cached, args=()):
+    db = Database(":memory:")
+    videos = _make_videos(1)
+    db.mark_seen(videos[0])
+    if cached is not None:
+        db.save_evidence(videos[0].id, cached)
+    fresh = Evidence(transcript="fresh", provider="groq")
+    with patch("fme.cli.GroqProvider") as MockProv, patch("fme.cli.download_video"):
+        MockProv.return_value.gather.return_value = fresh
+        result, db, _ = _sync(
+            tmp_path, monkeypatch, db=db, videos=videos, args=args, env={"GROQ_API_KEY": "k"},
+        )
+    return result, db, MockProv.return_value.gather
+
+
+def test_dry_run_writes_evidence_cache(tmp_path, monkeypatch):
+    result, db, gather = _evidence_run(tmp_path, monkeypatch, cached=None, args=["--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    gather.assert_called_once()
+    assert db.get_evidence("vid000").transcript == "fresh"
+
+
+def test_dry_run_reads_evidence_cache(tmp_path, monkeypatch):
+    cached = Evidence(transcript="cached", provider="groq")
+
+    result, _, gather = _evidence_run(tmp_path, monkeypatch, cached=cached, args=["--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    gather.assert_not_called()
+
+
+def test_cached_evidence_with_errors_is_refetched(tmp_path, monkeypatch):
+    cached = Evidence(transcript="", provider="groq", errors=["frames failed"])
+
+    result, db, gather = _evidence_run(tmp_path, monkeypatch, cached=cached, args=["--dry-run"])
+
+    gather.assert_called_once()
+    assert db.get_evidence("vid000").errors == []

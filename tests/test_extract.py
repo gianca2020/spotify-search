@@ -173,3 +173,41 @@ def test_extract_model_is_passed_to_subprocess():
     # prompt must arrive via stdin, not as a positional argv element
     assert captured["kwargs"].get("input") is not None
     assert not any(a.startswith("{") for a in captured["args"])
+
+
+# ---------------------------------------------------------------------------
+# Creator-audio items dropped from LLM output
+# ---------------------------------------------------------------------------
+
+def _llm_returning(items: list[dict]):
+    import json
+
+    def fn(_prompt: str) -> str:
+        return json.dumps({"video_type": "song_list", "items": items})
+
+    return fn
+
+
+def _item(kind: str, artist: str, title: str) -> dict:
+    return {
+        "kind": kind, "artist": artist, "title": title,
+        "evidence": [{"source": "caption", "quote": "x"}], "confidence": 0.9,
+    }
+
+
+def test_extract_drops_original_sound_songs():
+    items = [
+        _item("song", "Daily_Music231", "original sound"),
+        _item("song", "BAILEE", "Original Sound - BAILEE"),
+        _item("song", "Moby Grape", "Omaha"),
+    ]
+    result = extract("d", "", [], llm_fn=_llm_returning(items))
+
+    assert [i.title for i in result.items] == ["Omaha"]
+
+
+def test_extract_keeps_artist_items_with_empty_title():
+    items = [_item("artist", "Moby Grape", ""), _item("album", "Beach House", "Depression Cherry")]
+    result = extract("d", "", [], llm_fn=_llm_returning(items))
+
+    assert [i.kind for i in result.items] == ["artist", "album"]

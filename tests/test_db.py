@@ -247,3 +247,20 @@ def test_reset_video_clears_findings():
     db.reset_video("abc")
     cur = db._conn.execute("SELECT COUNT(*) FROM findings WHERE video_id = ?", ("abc",))
     assert cur.fetchone()[0] == 0
+
+
+def test_save_findings_replaces_existing_rows_for_video():
+    from fme.extract import ExtractionItem, EvidenceItem
+
+    db = Database(":memory:")
+    db.mark_seen(_make_video("v1"))
+    item = ExtractionItem(
+        kind="song", artist="A", title="T", confidence=0.9,
+        evidence=[EvidenceItem(source="caption", quote="q")],
+    )
+
+    db.save_findings("v1", [item])
+    db.save_findings("v1", [item])  # a retry must not duplicate rows
+
+    n = db._conn.execute("SELECT COUNT(*) FROM findings WHERE video_id='v1'").fetchone()[0]
+    assert n == 1

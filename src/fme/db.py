@@ -81,7 +81,8 @@ class Database:
         self._conn.commit()
 
     def save_findings(self, video_id: str, items: list) -> None:
-        """Persist ExtractionItem instances to the findings table."""
+        """Persist ExtractionItem instances to the findings table, replacing any earlier rows."""
+        self._conn.execute("DELETE FROM findings WHERE video_id = ?", (video_id,))
         for item in items:
             source = item.evidence[0].source if item.evidence else "unknown"
             quote = item.evidence[0].quote if item.evidence else ""
