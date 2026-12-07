@@ -55,6 +55,7 @@ class VideoReport:
     error: str = ""
     caption: str = ""
     attached_track: str = ""
+    note: str = ""  # e.g. "no video (photo slideshow) — caption/TikTok audio only"
 
 
 def _video_header(v: VideoReport) -> list[str]:
@@ -66,6 +67,8 @@ def _video_header(v: VideoReport) -> list[str]:
         lines.append(f"Caption: {caption}")
     if v.attached_track:
         lines.append(f"Attached track: {v.attached_track}")
+    if v.note:
+        lines.append(f"Evidence: {v.note}")
     lines.append("")
     return lines
 

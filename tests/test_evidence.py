@@ -156,3 +156,27 @@ def test_download_video_raises_when_result_has_no_video_stream(tmp_path):
 
     with pytest.raises(NoVideoStreamError):
         download_video("u", tmp_path, ydl_class=_fake_ydl(info, {}))
+
+
+def test_download_video_maps_format_not_available_to_no_video_stream(tmp_path):
+    class BoomYDL:
+        def __init__(self, opts): ...
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def extract_info(self, url, download=True):
+            raise RuntimeError("ERROR: [TikTok] 1: Requested format is not available. Use --list-formats")
+
+    with pytest.raises(NoVideoStreamError):
+        download_video("u", tmp_path, ydl_class=BoomYDL)
+
+
+def test_download_video_other_errors_propagate_unchanged(tmp_path):
+    class BoomYDL:
+        def __init__(self, opts): ...
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def extract_info(self, url, download=True):
+            raise RuntimeError("HTTP Error 503")
+
+    with pytest.raises(RuntimeError, match="503"):
+        download_video("u", tmp_path, ydl_class=BoomYDL)

@@ -964,3 +964,57 @@ def test_provider_off_extracts_from_caption_without_running_agy(tmp_path, monkey
 
     assert result.exit_code == 0, result.output
     _fake_evidence_provider.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Photo slideshows (no video stream)
+# ---------------------------------------------------------------------------
+
+_SLIDESHOW_LABEL = "no video (photo slideshow) — caption/TikTok audio only"
+
+
+def _slideshow_run(tmp_path, monkeypatch, *, db=None, download_error=None):
+    from fme.evidence import NoVideoStreamError
+
+    db = db if db is not None else Database(":memory:")
+    err = download_error or NoVideoStreamError("no video stream")
+    with patch("fme.cli.AgyProvider") as MockProv, \
+         patch("fme.cli.download_video", side_effect=err) as mock_dl:
+        result, db, sp = _sync(tmp_path, monkeypatch, db=db, match=_m("t1"))
+    return result, db, sp, MockProv.return_value.gather, mock_dl
+
+
+def test_slideshow_extracts_from_caption_and_caches_empty_evidence(tmp_path, monkeypatch):
+    result, db, sp, gather, _ = _slideshow_run(tmp_path, monkeypatch)
+
+    assert result.exit_code == 0, result.output
+    gather.assert_not_called()
+    sp.add_tracks.assert_called_once()  # extracted from the caption and added
+    assert db._conn.execute("SELECT status FROM videos").fetchone()[0] == "done"
+    ev = db.get_evidence("vid000")
+    assert ev is not None and ev.errors == [] and ev.transcript == "" and ev.onscreen == ""
+    assert _SLIDESHOW_LABEL in _report_text(tmp_path)
+
+
+def test_slideshow_is_not_downloaded_again_and_keeps_its_label(tmp_path, monkeypatch):
+    db = Database(":memory:")
+    _slideshow_run(tmp_path, monkeypatch, db=db)
+    db.reset_video("vid000")  # force a reprocess; the evidence cache stays
+
+    result, _, _, _, mock_dl = _slideshow_run(tmp_path, monkeypatch, db=db)
+
+    assert result.exit_code == 0, result.output
+    mock_dl.assert_not_called()
+    assert any(_SLIDESHOW_LABEL in p.read_text() for p in (tmp_path / "reports").glob("*.md"))
+
+
+def test_other_download_failure_still_marks_video_error_and_skips_extraction(tmp_path, monkeypatch):
+    extract_fn = MagicMock(side_effect=lambda **kw: _song_result())
+    with patch("fme.cli.download_video", side_effect=RuntimeError("HTTP Error 503")):
+        result, db, sp = _sync(tmp_path, monkeypatch, extract_fn=extract_fn)
+
+    assert result.exit_code == 0, result.output
+    extract_fn.assert_not_called()
+    status, error = db._conn.execute("SELECT status, error FROM videos").fetchone()
+    assert status == "error" and "503" in error
+    assert db.get_evidence("vid000") is None

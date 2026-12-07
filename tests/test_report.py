@@ -162,3 +162,12 @@ def test_report_summary_separates_new_and_already_in_playlist():
 
     assert "1 track(s) added to playlist" in text
     assert "1 already in playlist" in text
+
+
+def test_report_labels_photo_slideshow_videos():
+    v = VideoReport("v1", "https://t.tt/1", "done", added=[_make_added()],
+                    note="no video (photo slideshow) — caption/TikTok audio only")
+
+    text = _render([v])
+
+    assert "no video (photo slideshow) — caption/TikTok audio only" in text

@@ -41,8 +41,12 @@ class MediaProvider(Protocol):
     def gather(self, video_path: Path, hints: str) -> Evidence: ...
 
 
+# Evidence.provider stored for photo slideshows, so a cached row says "no video exists".
+NO_VIDEO_PROVIDER = "no_video"
+
+
 class NoVideoStreamError(RuntimeError):
-    """The downloaded file has no video stream (e.g. audio-only .m4a)."""
+    """The post has no video stream (a photo slideshow, or an audio-only download)."""
 
 
 def download_video(
@@ -66,7 +70,13 @@ def download_video(
         ydl_class = yt_dlp.YoutubeDL
 
     with ydl_class(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+        try:
+            info = ydl.extract_info(url, download=True)
+        except Exception as e:
+            # Photo slideshows have no video: yt-dlp finds no format with video and audio.
+            if "Requested format is not available" in str(e):
+                raise NoVideoStreamError(f"no video stream available: {url}") from e
+            raise
 
     try:
         download = info["requested_downloads"][0]
