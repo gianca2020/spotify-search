@@ -133,20 +133,6 @@ def test_sync_dry_run_zero_new_videos():
     assert "0 new" in result.output
 
 
-def test_sync_redo_calls_reset_video():
-    """--redo resets the video status and processes it."""
-    runner = CliRunner()
-    videos = _make_videos(1)
-
-    with patch("fme.cli.fetch_collection", return_value=videos), \
-         patch("fme.cli.Database") as MockDB:
-        MockDB.return_value.unseen_videos.return_value = [videos[0].id]
-        result = runner.invoke(main, ["sync", "--dry-run", "--redo", videos[0].id])
-
-    assert result.exit_code == 0, result.output
-    MockDB.return_value.reset_video.assert_called_once_with(videos[0].id)
-
-
 def test_load_dotenv_is_called_in_main():
     """load_dotenv() is invoked at main() startup, before any sync logic."""
     runner = CliRunner()
@@ -177,8 +163,9 @@ def test_sync_refetch_flag_skips_evidence_cache():
     MockProvider.return_value.gather.assert_called_once()
 
 
-def test_sync_video_error_does_not_stop_run():
+def test_sync_video_error_does_not_stop_run(tmp_path, monkeypatch):
     """A crash on video 2 of 3 leaves it as error; videos 1 and 3 are still processed."""
+    monkeypatch.chdir(tmp_path)  # the run writes data/ and reports/ into the cwd
     runner = CliRunner()
     videos = _make_videos(3)
     db = Database(":memory:")
@@ -204,7 +191,7 @@ def test_sync_video_error_does_not_stop_run():
          patch("fme.cli.load_dotenv"), \
          patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "fake_id"}):
         MockSpotify.from_auth.return_value = mock_spotify
-        result = runner.invoke(main, ["sync"])
+        result = runner.invoke(main, ["sync", "--config", _write_cfg(tmp_path)])
 
     assert result.exit_code == 0, result.output
 
@@ -1018,3 +1005,83 @@ def test_other_download_failure_still_marks_video_error_and_skips_extraction(tmp
     status, error = db._conn.execute("SELECT status, error FROM videos").fetchone()
     assert status == "error" and "503" in error
     assert db.get_evidence("vid000") is None
+
+
+# ---------------------------------------------------------------------------
+# Skipped-video notice and --redo semantics
+# ---------------------------------------------------------------------------
+
+def _db_with_processed(videos, statuses: dict[str, str]) -> Database:
+    db = Database(":memory:")
+    for v in videos:
+        if v.id in statuses:
+            db.mark_seen(v)
+            db.update_status(v.id, statuses[v.id])
+    return db
+
+
+def _described_videos(n: int):
+    videos = _make_videos(n)
+    for v in videos:
+        v.description = "Moby Grape, Omaha"
+    return videos
+
+
+@pytest.mark.parametrize("args", [[], ["--dry-run"]])
+def test_sync_notice_counts_previously_processed_videos(tmp_path, monkeypatch, args):
+    videos = _described_videos(3)
+    db = _db_with_processed(videos, {"vid000": "done", "vid001": "review"})
+
+    result, _, _ = _sync(tmp_path, monkeypatch, videos=videos, db=db, args=args)
+
+    assert result.exit_code == 0, result.output
+    assert "2 previously processed video(s) skipped" in result.output
+    assert "--redo" in result.output
+
+
+def test_sync_prints_no_notice_when_nothing_was_skipped(tmp_path, monkeypatch):
+    videos = _described_videos(2)
+
+    result, _, _ = _sync(tmp_path, monkeypatch, videos=videos, args=["--dry-run"])
+
+    assert "previously processed" not in result.output
+
+
+def _db_with_stale_done_video(video) -> Database:
+    db = _db_with_processed([video], {video.id: "done"})
+    db._conn.execute(
+        "INSERT INTO findings (video_id, kind, artist, title) VALUES (?, 'song', 'A', 'OLD')", (video.id,)
+    )
+    db.save_added(video.id, ["t_old"])
+    return db
+
+
+def test_dry_run_redo_processes_the_video_but_leaves_real_sync_state_alone(tmp_path, monkeypatch):
+    videos = _described_videos(1)
+    db = _db_with_stale_done_video(videos[0])
+    extract_fn = MagicMock(side_effect=lambda **kw: _song_result())
+
+    result, _, _ = _sync(
+        tmp_path, monkeypatch, videos=videos, db=db, extract_fn=extract_fn,
+        args=["--dry-run", "--redo", "vid000"],
+    )
+
+    assert result.exit_code == 0, result.output
+    extract_fn.assert_called_once()  # a `done` video is processed anyway
+    assert db._conn.execute("SELECT status FROM videos").fetchone()[0] == "done"
+    assert db._conn.execute("SELECT title FROM findings").fetchall() == [("OLD",)]
+    assert db._conn.execute("SELECT spotify_track_id FROM added").fetchall() == [("t_old",)]
+
+
+def test_real_redo_resets_the_video_and_reprocesses_it(tmp_path, monkeypatch):
+    videos = _described_videos(1)
+    db = _db_with_stale_done_video(videos[0])
+    extract_fn = MagicMock(side_effect=lambda **kw: _song_result())
+
+    result, _, _ = _sync(
+        tmp_path, monkeypatch, videos=videos, db=db, extract_fn=extract_fn, args=["--redo", "vid000"],
+    )
+
+    assert result.exit_code == 0, result.output
+    extract_fn.assert_called_once()
+    assert ("OLD",) not in db._conn.execute("SELECT title FROM findings").fetchall()

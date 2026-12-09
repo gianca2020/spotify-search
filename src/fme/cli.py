@@ -84,11 +84,23 @@ def sync(
     db = Database(_DB_PATH)
 
     if redo:
-        db.reset_video(redo)
+        if not dry_run:
+            db.reset_video(redo)
         videos = [v for v in videos if v.id == redo]
 
-    unseen_ids = db.unseen_videos([v.id for v in videos])
-    unseen = [v for v in videos if v.id in set(unseen_ids)]
+    if redo and dry_run:
+        # Audit one video whatever its status, and leave real-sync state untouched.
+        unseen = list(videos)
+    else:
+        unseen_ids = set(db.unseen_videos([v.id for v in videos]))
+        unseen = [v for v in videos if v.id in unseen_ids]
+
+    skipped_count = len(videos) - len(unseen)
+    if skipped_count:
+        click.echo(
+            f"{skipped_count} previously processed video(s) skipped (status done/review/skipped). "
+            "To re-run one, use --redo VIDEO_ID (add --dry-run to leave sync state untouched)."
+        )
 
     if limit:
         unseen = unseen[:limit]
