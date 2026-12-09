@@ -48,7 +48,7 @@ def main() -> None:
 
 
 @main.command()
-@click.option("--dry-run", is_flag=True, help="Show new videos without writing to DB or Spotify.")
+@click.option("--dry-run", is_flag=True, help="Save extraction audit results and evidence without Spotify writes or sync completion.")
 @click.option("--limit", type=int, default=None, help="Process at most N videos.")
 @click.option("--only", default=None, help="Process only the given video ID.")
 @click.option("--redo", default=None, help="Re-process the given video ID.")
@@ -84,16 +84,28 @@ def sync(
     db = Database(_DB_PATH)
 
     if redo:
-        db.reset_video(redo)
+        if not dry_run:
+            db.reset_video(redo)
         videos = [v for v in videos if v.id == redo]
 
-    unseen_ids = db.unseen_videos([v.id for v in videos])
-    unseen = [v for v in videos if v.id in set(unseen_ids)]
+    unseen_ids = [v.id for v in videos] if dry_run and redo else db.unseen_videos([v.id for v in videos])
+    unseen_id_set = set(unseen_ids)
+    unseen = [v for v in videos if v.id in unseen_id_set]
+    skipped_count = len(videos) - len(unseen)
+
+    if dry_run and skipped_count:
+        click.echo(
+            f"{skipped_count} previously processed video(s) skipped (done/review/skipped). "
+            "To audit one without changing sync state, use --dry-run --redo VIDEO_ID."
+        )
 
     if limit:
         unseen = unseen[:limit]
 
-    click.echo(f"{len(unseen)} new video(s) found.")
+    if dry_run and redo:
+        click.echo(f"{len(unseen)} video(s) selected for dry-run redo.")
+    else:
+        click.echo(f"{len(unseen)} new video(s) found.")
 
     # --- Spotify setup (non-dry-run only) ---
     spotify_client = None
@@ -149,11 +161,17 @@ def sync(
     video_reports: list[VideoReport] = []
     evidence_failures = 0  # consecutive videos whose evidence gathering failed
     abort_message = ""
+    run_id = None
+    if dry_run:
+        run_id = db.start_dry_run(cfg, dict(limit=limit, only=only, redo=redo, refetch=refetch))
+        click.echo(f"Dry-run audit saved in {_DB_PATH} (run {run_id}).")
 
     for v in unseen:
         click.echo(f"\n  {v.id}  {v.url}")
 
-        if not dry_run:
+        if dry_run:
+            db.start_dry_run_video(run_id, v)
+        else:
             db.mark_seen(v)
 
         try:
@@ -189,7 +207,9 @@ def sync(
                         reason = "; ".join(evidence.errors)
                         click.echo(f" failed: {reason}")
                         evidence_failures += 1
-                        if not dry_run:
+                        if dry_run:
+                            db.save_dry_run_error(run_id, v.id, f"evidence: {reason}")
+                        else:
                             db.update_status(v.id, "error", f"evidence: {reason}")
                             video_reports.append(VideoReport(
                                 video_id=v.id, url=v.url, status="error", error=f"evidence: {reason}",
@@ -221,6 +241,8 @@ def sync(
                 model=llm_model,
                 timeout_s=timeout_s,
             )
+            if dry_run:
+                db.save_dry_run_result(run_id, v.id, result)
             queries = resolve(result, cfg)
 
             # Texts a quote can be checked against, keyed by evidence source.
@@ -407,11 +429,16 @@ def sync(
             import traceback
             click.echo(f"    error: {e}")
             click.echo(traceback.format_exc())
-            if not dry_run:
+            if dry_run:
+                db.save_dry_run_error(run_id, v.id, str(e))
+            else:
                 db.update_status(v.id, "error", str(e))
                 video_reports.append(VideoReport(
                     video_id=v.id, url=v.url, status="error", error=str(e),
                 ))
+
+    if dry_run:
+        db.finish_dry_run(run_id, "aborted" if abort_message else "completed")
 
     unaccounted: list[str] = []
     if not dry_run:

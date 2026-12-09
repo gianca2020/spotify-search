@@ -63,7 +63,7 @@ model = "sonnet"
 
 ```bash
 fme sync                    # process new videos, add to playlist
-fme sync --dry-run          # everything except Spotify writes
+fme sync --dry-run          # cache evidence and save extraction audit; no Spotify access
 fme sync --limit 5          # cap at 5 videos (useful for testing)
 fme sync --only <video_id>  # process one specific video
 fme eval                    # score extraction accuracy against the labeled fixture
@@ -71,4 +71,53 @@ fme eval                    # score extraction accuracy against the labeled fixt
 
 ## State
 
-SQLite at `data/fme.db` — a video is never processed twice. Reports land in `reports/<date>.md` and show what was added and exactly where the evidence came from, so you can audit a run without rewatching any videos.
+SQLite at `data/fme.db` tracks sync state. Completed videos are skipped unless you use `--redo`; pending/error videos are retried. Real-sync reports land in `reports/<date>.md` and show what was added and where the evidence came from.
+
+### Inspect a dry run with SQLite
+
+Dry runs save a separate audit history in `dry_run_runs`, `dry_run_videos`, and `dry_run_findings`. The terminal prints the run ID. Each run records its timestamps, configuration, and selection options; each processed video retains its original TikTok URL, outcome, and any error. Findings retain kind, artist, title, confidence, and **all** evidence sources/quotes in `evidence_json`. Earlier runs are retained. Dry runs do not replace real-sync findings, mark videos completed, or access Spotify, so a later real sync still processes eligible videos. `--dry-run --redo <video_id>` audits an already processed video without resetting real-sync state. Evidence caching still works as before.
+
+Normal dry runs still skip videos marked `done`, `review`, or `skipped`, and print how many were excluded. Older versions could leave a video marked `done` with no findings or cached evidence. An absent audit result for such a video does not show that extraction missed it: the video was not retried. Inspect its saved state with:
+
+```sql
+SELECT v.id, v.url, v.status, v.first_seen,
+       EXISTS (SELECT 1 FROM evidence e WHERE e.video_id = v.id) AS has_cached_evidence,
+       (SELECT COUNT(*) FROM findings f WHERE f.video_id = v.id) AS real_findings
+FROM videos v
+WHERE v.id = 'YOUR_VIDEO_ID';
+```
+
+To audit that video, run `fme sync --dry-run --redo YOUR_VIDEO_ID`. It reuses successful cached evidence, or gathers it if missing, then saves a new audit result while preserving the existing real-sync status and findings. It does not add anything to Spotify. Dry runs do not perform Spotify matching, so a saved extraction does not establish whether Spotify would match or add it.
+
+From the project folder, open the database read-only (after your next dry run):
+
+```bash
+sqlite3 -readonly data/fme.db
+```
+
+At the `sqlite>` prompt, paste these commands to list the latest dry run, including videos with no findings or errors:
+
+```sql
+.headers on
+.mode line
+SELECT v.run_id, v.video_id, v.url AS tiktok_url,
+       v.status, v.video_type, v.error,
+       f.kind, f.artist, f.title, f.confidence, f.evidence_json
+FROM dry_run_videos AS v
+LEFT JOIN dry_run_findings AS f USING (run_id, video_id)
+WHERE v.run_id = (SELECT MAX(id) FROM dry_run_runs)
+ORDER BY v.video_id, f.id;
+```
+
+To find a saved song and its source URL across **all** dry runs, replace `Omaha` with part of the song title:
+
+```sql
+SELECT f.run_id, f.artist, f.title, v.url AS tiktok_url,
+       f.confidence, f.evidence_json
+FROM dry_run_findings AS f
+JOIN dry_run_videos AS v USING (run_id, video_id)
+WHERE f.title LIKE '%Omaha%'
+ORDER BY f.run_id DESC;
+```
+
+Use `SELECT * FROM dry_run_runs ORDER BY id DESC;` to see run context. Replace the latest-run subquery with a printed run ID to review a specific run. Video outcomes are `extracted`, `empty`, or `error`; `pending` means work was interrupted before an outcome was saved. A run stays `running` if interrupted, becomes `aborted` after the consecutive-evidence-failure limit, and otherwise becomes `completed` (individual video errors may still exist). Videos beyond a limit or abort point were not processed and have no audit rows. Type `.quit` to exit SQLite. Historical dry runs made before this feature cannot be reconstructed from the evidence cache alone.

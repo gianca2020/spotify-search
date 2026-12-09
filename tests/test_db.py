@@ -1,4 +1,6 @@
 """Tests for db.Database using :memory: SQLite."""
+import json
+
 from fme.db import Database
 from fme.tiktok import VideoMeta
 
@@ -274,3 +276,46 @@ def test_added_track_ids_returns_every_recorded_track():
     db.save_added("v2", ["t3"])
 
     assert db.added_track_ids() == {"t1", "t2", "t3"}
+
+
+def test_dry_run_history_survives_reopen_without_overwriting_real_findings(tmp_path):
+    from fme.extract import ExtractionItem, ExtractionResult, EvidenceItem
+
+    path = str(tmp_path / "audit.db")
+    db = Database(path)
+    video = _make_video()
+    db.mark_seen(video)
+    real_item = ExtractionItem(kind="song", artist="Real", title="Existing")
+    db.save_findings(video.id, [real_item])
+    db.update_status(video.id, "done")
+    result = ExtractionResult(video_type="song_list", items=[
+        ExtractionItem(kind=kind, artist="Artist", title=title, confidence=0.82,
+                       evidence=[EvidenceItem(source="caption", quote="first quote"),
+                                 EvidenceItem(source="onscreen", quote="second quote")])
+        for kind, title in [("song", "Song"), ("album", "Album"), ("artist", "")]
+    ])
+    for _ in range(2):
+        run_id = db.start_dry_run({"llm": {"model": "test"}}, {"redo": video.id})
+        db.start_dry_run_video(run_id, video)
+        db.save_dry_run_result(run_id, video.id, result)
+        db.finish_dry_run(run_id, "completed")
+    db._conn.close()
+
+    db = Database(path)
+    rows = db._conn.execute(
+        "SELECT f.run_id, v.video_id, v.url, f.kind, f.artist, f.title, "
+        "f.evidence_json, f.confidence FROM dry_run_findings f "
+        "JOIN dry_run_videos v USING (run_id, video_id) ORDER BY f.id"
+    ).fetchall()
+    assert len(rows) == 6
+    assert {row[0] for row in rows} == {1, 2}
+    assert rows[0][:6] == (1, video.id, video.url, "song", "Artist", "Song")
+    assert json.loads(rows[0][6]) == [ev.model_dump() for ev in result.items[0].evidence]
+    assert rows[0][7] == 0.82
+    assert db._conn.execute("SELECT artist, title FROM findings").fetchall() == [("Real", "Existing")]
+    assert db._conn.execute("SELECT status FROM videos").fetchone() == ("done",)
+    assert db._conn.execute("SELECT COUNT(*) FROM added").fetchone() == (0,)
+    runs = db._conn.execute("SELECT started_at, finished_at, status, config_json, options_json FROM dry_run_runs").fetchall()
+    assert all(start and finish and status == "completed" for start, finish, status, _, _ in runs)
+    assert json.loads(runs[0][3]) == {"llm": {"model": "test"}}
+    assert json.loads(runs[0][4]) == {"redo": video.id}

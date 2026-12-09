@@ -42,6 +42,37 @@ CREATE TABLE IF NOT EXISTS evidence (
     errors     TEXT,
     fetched_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS dry_run_runs (
+    id            INTEGER PRIMARY KEY,
+    started_at    TEXT NOT NULL,
+    finished_at   TEXT,
+    status        TEXT NOT NULL DEFAULT 'running',
+    config_json   TEXT NOT NULL,
+    options_json  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dry_run_videos (
+    run_id      INTEGER NOT NULL REFERENCES dry_run_runs(id),
+    video_id    TEXT NOT NULL,
+    url         TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'pending',
+    video_type  TEXT,
+    error       TEXT,
+    PRIMARY KEY (run_id, video_id)
+);
+
+CREATE TABLE IF NOT EXISTS dry_run_findings (
+    id            INTEGER PRIMARY KEY,
+    run_id        INTEGER NOT NULL,
+    video_id      TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    artist        TEXT,
+    title         TEXT,
+    evidence_json TEXT NOT NULL,
+    confidence    REAL,
+    FOREIGN KEY (run_id, video_id) REFERENCES dry_run_videos(run_id, video_id)
+);
 """
 
 
@@ -50,6 +81,57 @@ class Database:
         self._conn = sqlite3.connect(path)
         self._conn.executescript(_DDL)
         self._conn.commit()
+
+    def start_dry_run(self, config: dict, options: dict) -> int:
+        """Create an audit run independently of real-sync state."""
+        with self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO dry_run_runs (started_at, config_json, options_json) VALUES (?, ?, ?)",
+                (_now(), json.dumps(config), json.dumps(options)),
+            )
+        return cur.lastrowid
+
+    def finish_dry_run(self, run_id: int, status: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE dry_run_runs SET finished_at = ?, status = ? WHERE id = ?",
+                (_now(), status, run_id),
+            )
+
+    def start_dry_run_video(self, run_id: int, video: VideoMeta) -> None:
+        """Snapshot the source URL; pending rows also explain interrupted work."""
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO dry_run_videos (run_id, video_id, url) VALUES (?, ?, ?)",
+                (run_id, video.id, video.url),
+            )
+
+    def save_dry_run_result(self, run_id: int, video_id: str, result) -> None:
+        """Atomically save all extracted items and quotes, including empty outcomes."""
+        with self._conn:
+            self._conn.execute(
+                "UPDATE dry_run_videos SET status = ?, video_type = ? "
+                "WHERE run_id = ? AND video_id = ?",
+                ("extracted" if result.items else "empty", result.video_type, run_id, video_id),
+            )
+            self._conn.executemany(
+                "INSERT INTO dry_run_findings "
+                "(run_id, video_id, kind, artist, title, evidence_json, confidence) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (run_id, video_id, item.kind, item.artist, item.title,
+                     json.dumps([ev.model_dump() for ev in item.evidence]), item.confidence)
+                    for item in result.items
+                ],
+            )
+
+    def save_dry_run_error(self, run_id: int, video_id: str, error: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE dry_run_videos SET status = 'error', error = ? "
+                "WHERE run_id = ? AND video_id = ?",
+                (error, run_id, video_id),
+            )
 
     def unseen_videos(self, ids: list[str]) -> list[str]:
         """Return ids to process: not in the table, or with status pending/error."""

@@ -1,6 +1,7 @@
 """Tests for the sync CLI command using Click's test runner and in-memory fakes."""
 import os
 import tempfile
+from pathlib import Path
 from unittest.mock import patch, MagicMock, call
 
 import pytest
@@ -10,6 +11,17 @@ from fme.cli import main
 from fme.db import Database
 from fme.tiktok import VideoMeta
 from fme.report import TrackAdded
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cli(tmp_path, monkeypatch):
+    """Keep CLI artifacts out of the workspace and never call a model service."""
+    config = Path(__file__).resolve().parents[1] / "config.toml"
+    (tmp_path / "config.toml").write_text(config.read_text())
+    monkeypatch.chdir(tmp_path)
+    from fme.extract import ExtractionResult
+    with patch("fme.cli.extract", return_value=ExtractionResult(video_type="not_music_rec")):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -52,7 +64,7 @@ def test_sync_dry_run_prints_new_video_count():
     assert "3 new" in result.output
 
 
-def test_sync_dry_run_does_not_write_to_db():
+def test_sync_dry_run_does_not_write_real_sync_state():
     runner = CliRunner()
     videos = _make_videos(2)
 
@@ -62,6 +74,10 @@ def test_sync_dry_run_does_not_write_to_db():
         runner.invoke(main, ["sync", "--dry-run"])
 
     MockDB.return_value.mark_seen.assert_not_called()
+    MockDB.return_value.save_findings.assert_not_called()
+    MockDB.return_value.update_status.assert_not_called()
+    MockDB.return_value.save_added.assert_not_called()
+    MockDB.return_value.start_dry_run.assert_called_once()
 
 
 def test_sync_without_dry_run_writes_to_db():
@@ -133,8 +149,8 @@ def test_sync_dry_run_zero_new_videos():
     assert "0 new" in result.output
 
 
-def test_sync_redo_calls_reset_video():
-    """--redo resets the video status and processes it."""
+def test_sync_dry_run_redo_does_not_reset_video():
+    """Dry-run redo processes the video without deleting real findings."""
     runner = CliRunner()
     videos = _make_videos(1)
 
@@ -144,7 +160,8 @@ def test_sync_redo_calls_reset_video():
         result = runner.invoke(main, ["sync", "--dry-run", "--redo", videos[0].id])
 
     assert result.exit_code == 0, result.output
-    MockDB.return_value.reset_video.assert_called_once_with(videos[0].id)
+    MockDB.return_value.reset_video.assert_not_called()
+    MockDB.return_value.start_dry_run_video.assert_called_once()
 
 
 def test_load_dotenv_is_called_in_main():
@@ -1018,3 +1035,123 @@ def test_other_download_failure_still_marks_video_error_and_skips_extraction(tmp
     status, error = db._conn.execute("SELECT status, error FROM videos").fetchone()
     assert status == "error" and "503" in error
     assert db.get_evidence("vid000") is None
+
+
+def test_dry_run_persists_items_and_real_sync_reuses_evidence(tmp_path, monkeypatch):
+    result, db, sp = _sync(tmp_path, monkeypatch, args=["--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert sp.mock_calls == []
+    assert db._conn.execute("SELECT artist, title, confidence FROM dry_run_findings").fetchall() == [
+        ("Moby Grape", "Omaha", 0.9),
+    ]
+    assert db._conn.execute("SELECT video_id, url, status FROM dry_run_videos").fetchall() == [
+        ("vid000", _make_videos(1)[0].url, "extracted"),
+    ]
+    assert db.unseen_videos(["vid000"]) == ["vid000"]
+    assert db._conn.execute("SELECT COUNT(*) FROM findings").fetchone() == (0,)
+    assert db._conn.execute("SELECT COUNT(*) FROM added").fetchone() == (0,)
+    assert db.get_evidence("vid000") is not None
+    with patch("fme.cli.download_video") as download:
+        result, db, sp = _sync(tmp_path, monkeypatch, db=db, match=_m("t1"))
+    assert result.exit_code == 0, result.output
+    download.assert_not_called()
+    sp.add_tracks.assert_called_once()
+    assert db._conn.execute("SELECT status FROM videos").fetchone() == ("done",)
+    assert db._conn.execute("SELECT COUNT(*) FROM dry_run_findings").fetchone() == (1,)
+
+
+def test_dry_run_records_empty_and_extraction_error_and_continues(tmp_path, monkeypatch):
+    extract_fn = MagicMock(side_effect=[
+        ExtractionResult(video_type="not_music_rec"),
+        RuntimeError("extraction timed out"),
+        _song_result(),
+    ])
+    result, db, sp = _sync(tmp_path, monkeypatch, args=["--dry-run"],
+                           videos=_make_videos(3), extract_fn=extract_fn)
+    assert result.exit_code == 0, result.output
+    assert sp.mock_calls == []
+    rows = db._conn.execute(
+        "SELECT video_id, url, status, video_type, error FROM dry_run_videos ORDER BY video_id"
+    ).fetchall()
+    assert rows == [
+        ("vid000", _make_videos(3)[0].url, "empty", "not_music_rec", None),
+        ("vid001", _make_videos(3)[1].url, "error", None, "extraction timed out"),
+        ("vid002", _make_videos(3)[2].url, "extracted", "song_feature", None),
+    ]
+    assert db.unseen_videos([v.id for v in _make_videos(3)]) == [v.id for v in _make_videos(3)]
+    assert db._conn.execute("SELECT COUNT(*) FROM dry_run_findings").fetchone() == (1,)
+
+
+def test_dry_run_evidence_errors_are_saved_before_abort(tmp_path, monkeypatch):
+    result, db, sp, extract_fn, _ = _evidence_sequence(
+        tmp_path, monkeypatch, [_bad(), _bad(), _bad()], n_videos=5, args=["--dry-run"],
+    )
+    assert result.exit_code != 0
+    assert sp.mock_calls == []
+    extract_fn.assert_not_called()
+    rows = db._conn.execute("SELECT url, status, error FROM dry_run_videos").fetchall()
+    assert len(rows) == 3
+    assert all(url and status == "error" and "quota exhausted" in error for url, status, error in rows)
+    assert db._conn.execute("SELECT status, finished_at FROM dry_run_runs").fetchone()[0] == "aborted"
+    assert db.unseen_videos([v.id for v in _make_videos(5)]) == [v.id for v in _make_videos(5)]
+
+
+def test_dry_run_redo_preserves_completed_video_and_findings(tmp_path, monkeypatch):
+    db = Database(":memory:")
+    video = _make_videos(1)[0]
+    db.mark_seen(video)
+    db.save_findings(video.id, _song_result(title="Real title").items)
+    db.update_status(video.id, "done")
+    result, db, sp = _sync(tmp_path, monkeypatch, db=db, args=["--dry-run", "--redo", video.id])
+    assert result.exit_code == 0, result.output
+    assert sp.mock_calls == []
+    assert db._conn.execute("SELECT status FROM videos").fetchone() == ("done",)
+    assert db._conn.execute("SELECT title FROM findings").fetchone() == ("Real title",)
+    assert db._conn.execute("SELECT title FROM dry_run_findings").fetchone() == ("Omaha",)
+
+
+def test_real_sync_redo_still_resets_video(tmp_path, monkeypatch):
+    db = Database(":memory:")
+    video = _make_videos(1)[0]
+    db.mark_seen(video)
+    db.update_status(video.id, "done")
+    result, db, _ = _sync(tmp_path, monkeypatch, db=db, args=["--redo", video.id])
+    assert result.exit_code == 0, result.output
+    assert db._conn.execute("SELECT title FROM findings").fetchone() == ("Omaha",)
+    assert db._conn.execute("SELECT COUNT(*) FROM dry_run_runs").fetchone() == (0,)
+
+
+def test_legacy_done_video_without_evidence_is_explained_and_can_be_audited(tmp_path, monkeypatch):
+    """Old completion state must not hide why a video is absent from an audit."""
+    db = Database(":memory:")
+    video = _make_videos(1)[0]
+    db.mark_seen(video)
+    db.update_status(video.id, "done")
+    assert db.get_evidence(video.id) is None
+    extract_fn = MagicMock(return_value=_song_result())
+
+    result, _, sp = _sync(tmp_path, monkeypatch, db=db, args=["--dry-run"],
+                           extract_fn=extract_fn)
+    assert result.exit_code == 0, result.output
+    assert "1 previously processed video(s) skipped" in result.output
+    assert "--dry-run --redo VIDEO_ID" in result.output
+    extract_fn.assert_not_called()
+    assert sp.mock_calls == []
+
+    result, _, sp = _sync(tmp_path, monkeypatch, db=db,
+                           args=["--dry-run", "--redo", video.id], extract_fn=extract_fn)
+    assert result.exit_code == 0, result.output
+    assert "1 video(s) selected for dry-run redo" in result.output
+    extract_fn.assert_called_once()
+    assert sp.mock_calls == []
+    assert db.get_evidence(video.id) is not None
+    assert db._conn.execute(
+        "SELECT f.title, v.url FROM dry_run_findings f "
+        "JOIN dry_run_videos v USING (run_id, video_id)"
+    ).fetchall() == [("Omaha", video.url)]
+    assert db._conn.execute("SELECT status FROM videos").fetchone() == ("done",)
+    assert db._conn.execute("SELECT COUNT(*) FROM findings").fetchone() == (0,)
+    assert db._conn.execute("SELECT COUNT(*) FROM added").fetchone() == (0,)
+
+    # Even after an explicit audit, normal sync selection still honors completion.
+    assert db.unseen_videos([video.id]) == []
