@@ -31,11 +31,9 @@ Caption: {description}
 Attached artists: {artists}
 
 Extract what the creator is recommending. The attached track is TikTok's audio \
-attribution — it is what's literally playing in the video and is highly reliable. \
-Include it as a recommendation when the creator appears to be featuring or showcasing \
-that song (even if the caption is vague or hashtag-heavy). If the caption or transcript \
-explicitly name a DIFFERENT song or artist, extract those too — but do not let hashtag \
-mentions alone override the playing track.
+attribution and is often just background music under a talking video. Only extract it \
+if the creator explicitly names or discusses that song; if the caption, transcript or \
+on-screen text recommend anything, ignore the attached track.
 When you quote from the transcript, use source "transcript".
 When you quote text visible on screen, use source "onscreen".
 
@@ -93,6 +91,53 @@ class ExtractionResult(BaseModel):
     @classmethod
     def _coerce_items(cls, v: Any) -> Any:
         return v or []
+
+
+def _has_creator_evidence(item: ExtractionItem) -> bool:
+    """True if any evidence comes from something the creator wrote or said (not the track)."""
+    return any(ev.source in ("caption", "transcript", "onscreen") for ev in item.evidence)
+
+
+_ARTIST_MATCH_THRESHOLD = 0.85
+
+
+def _same_artist(a: str, b: str) -> bool:
+    from fme.match import name_score  # lazy: match -> rules -> extract
+    return bool(a and b) and name_score(a, b) >= _ARTIST_MATCH_THRESHOLD
+
+
+_MIN_TEXT_ARTIST_LEN = 5  # shorter names ("Fine", "War") are too often ordinary words
+
+
+def _artist_in_text(artist: str, texts: list[str]) -> bool:
+    """True if `artist` appears as a whole word/phrase in any text, after normalize()."""
+    from fme.match import normalize
+    name = " ".join(normalize(artist).split())
+    if len(name) < _MIN_TEXT_ARTIST_LEN:
+        return False
+    pattern = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+    return any(pattern.search(" ".join(normalize(t).split())) for t in texts if t)
+
+
+def _track_artist_named(
+    artists: list[str], items: list[ExtractionItem], texts: list[str]
+) -> bool:
+    """True if an attached artist matches a creator-evidenced item's artist or is named in the text."""
+    return any(
+        any(_same_artist(item.artist, a) for item in items if _has_creator_evidence(item))
+        or _artist_in_text(a, texts)
+        for a in artists
+    )
+
+
+def _song_present(items: list[ExtractionItem], artists: list[str], track: str) -> bool:
+    from fme.match import name_score
+    return any(
+        item.kind == "song"
+        and name_score(item.title, track) >= _ARTIST_MATCH_THRESHOLD
+        and any(_same_artist(item.artist, a) for a in artists)
+        for item in items
+    )
 
 
 def is_creator_audio(track: str, uploader: str) -> bool:
@@ -180,6 +225,26 @@ def extract(
 
     # Drop low-confidence items (keep those with no evidence only if confidence is reasonable)
     result.items = [i for i in result.items if i.confidence >= min_confidence and i.evidence]
+
+    # The attached track is often background music, so never trust an item backed only by it.
+    result.items = [i for i in result.items if _has_creator_evidence(i)]
+
+    # But when the creator names the track's artist, the background song is usually that
+    # artist's showcase: add the attached track back (the LLM may have omitted it).
+    if (
+        result.items
+        and track
+        and not is_creator_audio(track, uploader)
+        and _track_artist_named(artists, result.items, [description, transcript, onscreen_text])
+        and not _song_present(result.items, artists, track)
+    ):
+        result.items.append(ExtractionItem(
+            kind="song",
+            artist=artists[0],
+            title=track,
+            evidence=[EvidenceItem(source="track", quote=track)],
+            confidence=0.6,
+        ))
 
     # Fallback: if LLM found nothing AND the track is a real song → treat as "song I liked"
     if not result.items and track and not is_creator_audio(track, uploader):

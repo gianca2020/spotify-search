@@ -1,4 +1,5 @@
 """Unit tests for extraction logic — no LLM calls, no network."""
+import json
 import subprocess
 from unittest.mock import MagicMock, patch
 
@@ -122,6 +123,142 @@ def test_extract_track_ignored_when_llm_found_something():
     )
     # LLM found something → track is NOT used as fallback
     assert all(item.title != "Fade Into You" for item in result.items)
+
+
+def _llm_with_items(*items: tuple[str, str, list[tuple[str, str]]]):
+    """Fake LLM returning (artist, title, [(source, quote), ...]) song items."""
+    payload = {"video_type": "song_list", "items": [
+        {"kind": "song", "artist": a, "title": t, "confidence": 0.9,
+         "evidence": [{"source": s, "quote": q} for s, q in ev]}
+        for a, t, ev in items
+    ]}
+    return lambda prompt: json.dumps(payload)
+
+
+def test_extract_drops_track_only_item_when_creator_named_songs():
+    result = extract(
+        description="five songs", track="Fade Into You", artists=["Mazzy Star"],
+        uploader="differentuser",
+        llm_fn=_llm_with_items(
+            ("The Walkmen", "The Rat", [("transcript", "The Rat by The Walkmen")]),
+            ("Mazzy Star", "Fade Into You", [("track", "Fade Into You")]),
+        ),
+    )
+    assert [i.title for i in result.items] == ["The Rat"]
+
+
+def test_extract_keeps_track_only_item_when_nothing_else_named():
+    result = extract(
+        description="just a vibe", track="Fade Into You", artists=["Mazzy Star"],
+        uploader="differentuser",
+        llm_fn=_llm_with_items(("Mazzy Star", "Fade Into You", [("track", "Fade Into You")])),
+    )
+    # Track-only items are removed, then the unchanged fallback returns the attached track.
+    assert [i.title for i in result.items] == ["Fade Into You"]
+    assert result.items[0].evidence[0].source == "track"
+
+
+def test_extract_adds_attached_track_when_creator_named_its_artist():
+    # The LLM recommended only the artist; the background song is that artist's showcase.
+    llm = _llm_with_items(("Audrey Hobert", "", [("caption", "audrey hobert")]))
+    result = extract(
+        description="audrey hobert", track="Shooting star", artists=["Audrey Hobert"],
+        uploader="differentuser", llm_fn=llm,
+    )
+    assert [(i.artist, i.title) for i in result.items] == [
+        ("Audrey Hobert", ""), ("Audrey Hobert", "Shooting star"),
+    ]
+    assert result.items[-1].evidence[0].source == "track"
+
+
+def test_extract_artist_match_is_fuzzy():
+    llm = _llm_with_items(("The Crying Nudes", "", [("transcript", "the crying nudes")]))
+    result = extract(
+        description="x", track="New York Mystic Pretty", artists=["The Crying Nudz"],
+        uploader="differentuser", llm_fn=llm,
+    )
+    assert [i.title for i in result.items] == ["", "New York Mystic Pretty"]
+
+
+def test_extract_checks_every_attached_artist():
+    llm = _llm_with_items(("Geese", "", [("caption", "geese")]))
+    result = extract(
+        description="x", track="Au Pays du Cocaine", artists=["Cameron Winter", "Geese"],
+        uploader="differentuser", llm_fn=llm,
+    )
+    assert [i.title for i in result.items] == ["", "Au Pays du Cocaine"]
+
+
+def test_extract_does_not_add_track_by_unnamed_artist():
+    llm = _llm_with_items(("The Walkmen", "The Rat", [("transcript", "The Rat")]))
+    result = extract(
+        description="x", track="Fade Into You", artists=["Mazzy Star"],
+        uploader="differentuser", llm_fn=llm,
+    )
+    assert [i.title for i in result.items] == ["The Rat"]
+
+
+def test_extract_adds_track_when_artist_named_in_caption_without_an_item():
+    # Geese-style: the caption names the band but the LLM extracted a different artist.
+    llm = _llm_with_items(("Cameron Winter", "If You Turn Back Now", [("transcript", "if you turn back now")]))
+    result = extract(
+        description="Back on my geese bullshit", track="Au Pays du Cocaine",
+        artists=["Geese"], uploader="differentuser", llm_fn=llm,
+    )
+    assert [i.title for i in result.items] == ["If You Turn Back Now", "Au Pays du Cocaine"]
+
+
+@pytest.mark.parametrize("field", ["transcript", "onscreen_text"])
+def test_extract_artist_text_match_also_checks_transcript_and_onscreen(field):
+    llm = _llm_with_items(("The Walkmen", "The Rat", [("caption", "The Rat")]))
+    result = extract(
+        description="x", track="Au Pays du Cocaine", artists=["Geese"],
+        uploader="differentuser", llm_fn=llm, **{field: "this is the new GEESE record"},
+    )
+    assert [i.title for i in result.items] == ["The Rat", "Au Pays du Cocaine"]
+
+
+@pytest.mark.parametrize("artist, text", [
+    ("War", "war is bad"),          # short name used as an ordinary word
+    ("Fine", "I'm doing fine"),
+    ("Beach", "beachy summer vibes"),  # long enough, but only a substring of another word
+])
+def test_extract_artist_text_match_ignores_short_names_and_substrings(artist, text):
+    llm = _llm_with_items(("The Walkmen", "The Rat", [("caption", "The Rat")]))
+    result = extract(
+        description=text, track="Some Song", artists=[artist],
+        uploader="differentuser", llm_fn=llm,
+    )
+    assert [i.title for i in result.items] == ["The Rat"]
+
+
+def test_extract_does_not_add_creator_audio_track_even_if_artist_named():
+    llm = _llm_with_items(("someuser", "", [("caption", "someuser")]))
+    result = extract(
+        description="x", track="original sound", artists=["someuser"],
+        uploader="someuser", llm_fn=llm,
+    )
+    assert [i.title for i in result.items] == [""]
+
+
+def test_extract_keeps_item_with_track_and_transcript_evidence():
+    result = extract(
+        description="five songs", track="Fade Into You", artists=["Mazzy Star"],
+        uploader="differentuser",
+        llm_fn=_llm_with_items(
+            ("The Walkmen", "The Rat", [("transcript", "The Rat by The Walkmen")]),
+            ("Mazzy Star", "Fade Into You",
+             [("track", "Fade Into You"), ("transcript", "Fade Into You by Mazzy Star")]),
+        ),
+    )
+    assert [i.title for i in result.items] == ["The Rat", "Fade Into You"]
+
+
+def test_extract_prompt_does_not_call_track_reliable():
+    seen: list[str] = []
+    extract(description="x", track="t", artists=[], llm_fn=lambda p: seen.append(p) or _fake_llm_empty(p))
+    assert "highly reliable" not in seen[0]
+    assert "background music" in seen[0]
 
 
 # ---------------------------------------------------------------------------
