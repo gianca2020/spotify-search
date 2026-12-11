@@ -27,6 +27,7 @@ def _resp(method: str, status: int, json: dict) -> httpx.Response:
 # ---------------------------------------------------------------------------
 
 def test_get_or_create_playlist_finds_existing():
+    """An existing playlist with the name is reused; no new one is created."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -47,6 +48,7 @@ def test_get_or_create_playlist_finds_existing():
 
 
 def test_get_or_create_playlist_creates_new():
+    """If no playlist has the name, one is created and flagged as new."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -70,6 +72,7 @@ def test_get_or_create_playlist_creates_new():
 # ---------------------------------------------------------------------------
 
 def test_search_track_found():
+    """search_track returns the Spotify ID of the found song."""
     track = {"id": "track999", "name": "Fade Into You", "artists": [{"name": "Mazzy Star"}]}
     client = SpotifyClient(
         client_id="test-id",
@@ -87,6 +90,7 @@ def test_search_track_found():
 
 
 def test_search_track_not_found():
+    """search_track returns None when Spotify finds nothing."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -107,6 +111,7 @@ def test_search_track_not_found():
 # ---------------------------------------------------------------------------
 
 def test_add_tracks_calls_post():
+    """Adding tracks sends one request with the track URIs."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -129,6 +134,7 @@ def test_add_tracks_calls_post():
 # ---------------------------------------------------------------------------
 
 def test_playlist_track_ids_paginated():
+    """Reading the playlist follows every page and handles both old and new field names."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -161,6 +167,7 @@ def _track_item(id: str, name: str, artists: list[str]) -> dict:
 
 
 def test_search_tracks_returns_list_with_name_and_artists():
+    """Search results come back with id, name and artist names."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -221,6 +228,7 @@ def test_search_tracks_falls_back_to_title_only_when_artist_empty():
 
 
 def test_search_tracks_returns_empty_on_no_results():
+    """No search results gives an empty list."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -241,6 +249,7 @@ def test_search_tracks_returns_empty_on_no_results():
 # ---------------------------------------------------------------------------
 
 def test_search_artist_returns_artist_list():
+    """Artist search returns each artist's id and name."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -260,6 +269,7 @@ def test_search_artist_returns_artist_list():
 
 
 def test_search_album_returns_album_list():
+    """Album search returns id, name and artist for each album."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -279,6 +289,7 @@ def test_search_album_returns_album_list():
 
 
 def test_album_tracks_returns_tracks_up_to_n():
+    """album_tracks returns only the first n tracks, in album order."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -396,6 +407,7 @@ def test_artist_tracks_via_search_never_calls_top_tracks_endpoint():
 # ---------------------------------------------------------------------------
 
 def test_quota_exceeded_raises_friendly_error():
+    """Spotify's quota error becomes a clear message telling you to wait 24 h."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",
@@ -415,6 +427,7 @@ def test_quota_exceeded_raises_friendly_error():
 # ---------------------------------------------------------------------------
 
 def test_add_tracks_405_fallback_uses_put_on_new_playlist():
+    """A brand-new playlist that rejects POST (405) gets its tracks via PUT instead."""
     mock_http = _build_http(
         get_responses=[],
         post_responses=[
@@ -430,6 +443,7 @@ def test_add_tracks_405_fallback_uses_put_on_new_playlist():
 
 
 def test_add_tracks_405_on_existing_playlist_raises():
+    """A 405 on an existing playlist is a real error and isn't hidden."""
     mock_http = _build_http(
         get_responses=[],
         post_responses=[
@@ -483,6 +497,7 @@ def _client_with_auth(get_responses: list[httpx.Response], auth) -> SpotifyClien
 
 
 def test_request_refreshes_token_on_401_and_retries():
+    """An expired token (401) is refreshed once and the request retried."""
     auth = _FakeAuth()
     client = _client_with_auth(
         [_resp("GET", 401, {"error": {"message": "expired"}}), _resp("GET", 200, {"ok": True})],
@@ -496,6 +511,7 @@ def test_request_refreshes_token_on_401_and_retries():
 
 
 def test_request_raises_when_401_persists_after_refresh():
+    """If the token is still rejected after a refresh, it errors instead of looping."""
     auth = _FakeAuth()
     client = _client_with_auth(
         [_resp("GET", 401, {}), _resp("GET", 401, {}), _resp("GET", 200, {})], auth
@@ -508,6 +524,7 @@ def test_request_raises_when_401_persists_after_refresh():
 
 
 def test_request_401_without_auth_raises():
+    """A 401 with no way to refresh is an error."""
     client = _client_with_auth([_resp("GET", 401, {})], None)
 
     with pytest.raises(httpx.HTTPStatusError):
@@ -515,6 +532,7 @@ def test_request_401_without_auth_raises():
 
 
 def test_playlist_tracks_returns_labels_with_name_and_artists():
+    """Playlist tracks are labelled "Song – Artist" for the "no source" list."""
     client = SpotifyClient(
         client_id="test-id",
         access_token="fake-token",

@@ -9,18 +9,23 @@ from unittest.mock import MagicMock
 # ---------------------------------------------------------------------------
 
 def test_normalize_lowercases():
+    """Names are lowercased before comparing."""
     assert normalize("Fade Into You") == "fade into you"
 
 def test_normalize_removes_feat():
+    """"(feat. X)" is removed so it doesn't hurt the match."""
     assert normalize("Song Name (feat. Artist)") == "song name "
 
 def test_normalize_removes_remastered():
+    """"- Remastered" is removed so remasters match the original title."""
     assert normalize("The Rat - Remastered") == "the rat "
 
 def test_normalize_removes_punctuation():
+    """Punctuation is removed before comparing."""
     assert normalize("It's Alright, Ma") == "its alright ma"
 
 def test_normalize_strips_accents():
+    """Accents are removed, so "Björk" matches "Bjork"."""
     assert normalize("Björk") == "bjork"
     assert normalize("naïve") == "naive"
     assert normalize("Sigur Rós") == "sigur ros"
@@ -31,14 +36,17 @@ def test_normalize_strips_accents():
 # ---------------------------------------------------------------------------
 
 def test_fuzzy_score_exact():
+    """Identical names score 1.0."""
     assert fuzzy_score("fade into you", "fade into you") == 1.0
 
 def test_fuzzy_score_similar():
     # rapidfuzz token_set_ratio treats "remastered" as an extra token — scores high
+    """A name with an extra word still scores high (0.9+)."""
     score = fuzzy_score("fade into you", "fade into you remastered")
     assert score >= 0.9
 
 def test_fuzzy_score_different():
+    """Unrelated names score low (under 0.5)."""
     score = fuzzy_score("fade into you", "smells like teen spirit")
     assert score < 0.5
 
@@ -71,6 +79,7 @@ def _fake_client(results: list[dict]) -> MagicMock:
 
 
 def test_find_match_returns_match_result_on_good_match():
+    """A correct Spotify result is returned as the match."""
     client = _fake_client([{"id": "track_abc", "name": "Fade Into You", "artists": ["Mazzy Star"]}])
     result = find_match(client, _query("Fade Into You", "Mazzy Star"), review_floor=0.0)
     assert isinstance(result, MatchResult)
@@ -78,6 +87,7 @@ def test_find_match_returns_match_result_on_good_match():
 
 
 def test_find_match_match_result_has_score_and_candidate():
+    """The match includes its score and what Spotify found, for the report."""
     client = _fake_client([{"id": "t1", "name": "Fade Into You", "artists": ["Mazzy Star"]}])
     result = find_match(client, _query("Fade Into You", "Mazzy Star"), review_floor=0.0)
     assert result is not None
@@ -87,12 +97,14 @@ def test_find_match_match_result_has_score_and_candidate():
 
 
 def test_find_match_returns_none_when_no_result():
+    """No Spotify results means no match."""
     client = _fake_client([])
     result = find_match(client, _query())
     assert result is None
 
 
 def test_find_match_uses_fuzzy_scoring_to_pick_best():
+    """The best-scoring result wins, not just the first one."""
     client = _fake_client([
         {"id": "good", "name": "Fade Into You", "artists": ["Mazzy Star"]},
         {"id": "bad", "name": "Smells Like Teen Spirit", "artists": ["Nirvana"]},
@@ -185,6 +197,7 @@ def test_find_match_artist_query_returns_none_without_searching():
 # ---------------------------------------------------------------------------
 
 def test_name_score_exact_match_is_1():
+    """Identical artist/album names score 1.0."""
     assert name_score("Mazzy Star", "Mazzy Star") == 1.0
 
 
@@ -194,6 +207,7 @@ def test_name_score_beach_vs_beach_house_is_below_threshold():
 
 
 def test_name_score_different_names_low():
+    """Different artist names score low."""
     assert name_score("Radiohead", "Mazzy Star") < 0.5
 
 

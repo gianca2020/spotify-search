@@ -32,6 +32,7 @@ def _item(kind="song", artist="A", title="T", is_cover=False, original_artist=No
 # ---------------------------------------------------------------------------
 
 def test_resolve_song_passthrough():
+    """A plain song recommendation becomes one Spotify search with the same title and artist."""
     result = _result(_item(kind="song", artist="Mazzy Star", title="Fade Into You"))
     queries = resolve(result, _BASE_CONFIG)
     assert len(queries) == 1
@@ -41,6 +42,7 @@ def test_resolve_song_passthrough():
 
 
 def test_resolve_cover_uses_original_artist():
+    """With cover = "original", a cover is searched under the original artist."""
     result = _result(_item(kind="song", artist="Some Cover Artist", title="The Rat", is_cover=True, original_artist="The Walkmen"))
     queries = resolve(result, _BASE_CONFIG)
     assert len(queries) == 1
@@ -48,12 +50,14 @@ def test_resolve_cover_uses_original_artist():
 
 
 def test_resolve_not_music_rec_skipped():
+    """Videos the LLM says aren't music recommendations produce no searches."""
     result = _result(video_type="not_music_rec")
     queries = resolve(result, _BASE_CONFIG)
     assert queries == []
 
 
 def test_resolve_low_confidence_items_dropped():
+    """Items the LLM is unsure about (confidence 0.1) are dropped before searching."""
     result = _result(
         _item(kind="song", confidence=0.9),
         _item(kind="song", confidence=0.1),
@@ -63,6 +67,7 @@ def test_resolve_low_confidence_items_dropped():
 
 
 def test_resolve_album_top_n_gives_n_from_config():
+    """With album = "top_n", an album recommendation asks for album_n tracks (2 here)."""
     result = _result(_item(kind="album", artist="Radiohead", title="In Rainbows"))
     queries = resolve(result, _BASE_CONFIG)
     assert len(queries) == 1
@@ -71,6 +76,7 @@ def test_resolve_album_top_n_gives_n_from_config():
 
 
 def test_resolve_artist_top_track_gives_n_1():
+    """With artist = "top_track", an artist recommendation asks for 1 track."""
     result = _result(_item(kind="artist", artist="Radiohead", title=""))
     queries = resolve(result, _BASE_CONFIG)
     assert len(queries) == 1
@@ -79,6 +85,7 @@ def test_resolve_artist_top_track_gives_n_1():
 
 
 def test_resolve_album_skip_drops_query():
+    """With album = "skip", album recommendations are ignored."""
     cfg = {**_BASE_CONFIG, "rules": {**_BASE_CONFIG["rules"], "album": "skip"}}
     result = _result(_item(kind="album", artist="Radiohead", title="In Rainbows"))
     queries = resolve(result, cfg)
@@ -86,6 +93,7 @@ def test_resolve_album_skip_drops_query():
 
 
 def test_resolve_artist_skip_drops_query():
+    """With artist = "skip", artist recommendations are ignored."""
     cfg = {**_BASE_CONFIG, "rules": {**_BASE_CONFIG["rules"], "artist": "skip"}}
     result = _result(_item(kind="artist", artist="Radiohead", title=""))
     queries = resolve(result, cfg)
@@ -93,6 +101,7 @@ def test_resolve_artist_skip_drops_query():
 
 
 def test_resolve_album_review_marks_for_review():
+    """With album = "review", albums go to the report's review list instead of the playlist."""
     cfg = {**_BASE_CONFIG, "rules": {**_BASE_CONFIG["rules"], "album": "review"}}
     result = _result(_item(kind="album", artist="Radiohead", title="In Rainbows"))
     queries = resolve(result, cfg)
@@ -101,6 +110,7 @@ def test_resolve_album_review_marks_for_review():
 
 
 def test_resolve_artist_review_marks_for_review():
+    """With artist = "review", artists go to the report's review list instead of the playlist."""
     cfg = {**_BASE_CONFIG, "rules": {**_BASE_CONFIG["rules"], "artist": "review"}}
     result = _result(_item(kind="artist", artist="Radiohead", title=""))
     queries = resolve(result, cfg)
@@ -109,6 +119,7 @@ def test_resolve_artist_review_marks_for_review():
 
 
 def test_resolve_album_full_gives_n_none():
+    """With album = "full", the whole album is requested (n is None = no limit)."""
     cfg = {**_BASE_CONFIG, "rules": {**_BASE_CONFIG["rules"], "album": "full"}}
     result = _result(_item(kind="album", artist="Radiohead", title="In Rainbows"))
     queries = resolve(result, cfg)
@@ -117,6 +128,7 @@ def test_resolve_album_full_gives_n_none():
 
 
 def test_resolve_attaches_item_evidence_to_each_query():
+    """Each search keeps its own quotes, so the report shows where each song came from."""
     from fme.extract import EvidenceItem, ExtractionItem, ExtractionResult
     from fme.rules import resolve
 

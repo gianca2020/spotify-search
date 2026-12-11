@@ -17,6 +17,7 @@ def _make_video(id: str = "abc123") -> VideoMeta:
 
 
 def test_unseen_videos_returns_all_on_first_call():
+    """On a fresh database, every video counts as new."""
     db = Database(":memory:")
     ids = ["vid001", "vid002", "vid003"]
     unseen = db.unseen_videos(ids)
@@ -24,6 +25,7 @@ def test_unseen_videos_returns_all_on_first_call():
 
 
 def test_unseen_videos_returns_empty_after_done():
+    """Videos marked done are not processed again on the next run."""
     db = Database(":memory:")
     videos = [_make_video(f"vid{i:03d}") for i in range(3)]
     ids = [v.id for v in videos]
@@ -37,6 +39,7 @@ def test_unseen_videos_returns_empty_after_done():
 
 
 def test_unseen_videos_returns_only_new_and_pending():
+    """Only videos not yet finished are returned; a done video is left out."""
     db = Database(":memory:")
     v1 = _make_video("vid001")
     db.mark_seen(v1)
@@ -47,6 +50,7 @@ def test_unseen_videos_returns_only_new_and_pending():
 
 
 def test_mark_seen_is_idempotent():
+    """Marking the same video seen twice doesn't crash or create a duplicate."""
     db = Database(":memory:")
     v = _make_video("abc")
     db.mark_seen(v)
@@ -57,6 +61,7 @@ def test_mark_seen_is_idempotent():
 
 
 def test_update_status_changes_video_status():
+    """update_status saves the new status (e.g. done)."""
     db = Database(":memory:")
     v = _make_video("abc")
     db.mark_seen(v)
@@ -66,6 +71,7 @@ def test_update_status_changes_video_status():
 
 
 def test_update_status_stores_error():
+    """An error status keeps its message, so you can see why a video failed."""
     db = Database(":memory:")
     v = _make_video("abc")
     db.mark_seen(v)
@@ -77,6 +83,7 @@ def test_update_status_stores_error():
 
 
 def test_save_findings_inserts_rows():
+    """What the LLM extracted (title, artist) is saved for the video."""
     from fme.extract import ExtractionItem, EvidenceItem
     db = Database(":memory:")
     v = _make_video("abc")
@@ -95,6 +102,7 @@ def test_save_findings_inserts_rows():
 
 
 def test_save_added_inserts_rows():
+    """The Spotify track IDs a video produced are saved, linked to that video."""
     db = Database(":memory:")
     v = _make_video("abc")
     db.mark_seen(v)
@@ -105,6 +113,7 @@ def test_save_added_inserts_rows():
 
 
 def test_tables_created_on_init():
+    """Opening the database creates all four tables."""
     db = Database(":memory:")
     cur = db._conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
@@ -118,6 +127,7 @@ def test_tables_created_on_init():
 # ---------------------------------------------------------------------------
 
 def test_evidence_round_trips():
+    """Cached evidence (transcript, on-screen text) comes back exactly as saved."""
     from fme.evidence import Evidence
     db = Database(":memory:")
     v = _make_video("abc")
@@ -135,11 +145,13 @@ def test_evidence_round_trips():
 
 
 def test_evidence_missing_returns_none():
+    """A video with no cached evidence returns None, not an empty result."""
     db = Database(":memory:")
     assert db.get_evidence("nonexistent") is None
 
 
 def test_evidence_errors_round_trip():
+    """Evidence errors are cached too, so a failed video can be spotted and retried."""
     from fme.evidence import Evidence
     db = Database(":memory:")
     v = _make_video("abc")
@@ -153,6 +165,7 @@ def test_evidence_errors_round_trip():
 
 
 def test_evidence_save_overwrites_on_refetch():
+    """Re-fetching evidence replaces the old cached copy."""
     from fme.evidence import Evidence
     db = Database(":memory:")
     v = _make_video("abc")
@@ -170,6 +183,7 @@ def test_evidence_save_overwrites_on_refetch():
 # ---------------------------------------------------------------------------
 
 def test_unseen_videos_returns_error_video_for_retry():
+    """Videos that errored are retried on the next run."""
     db = Database(":memory:")
     v = _make_video("abc")
     db.mark_seen(v)
@@ -179,6 +193,7 @@ def test_unseen_videos_returns_error_video_for_retry():
 
 
 def test_unseen_videos_returns_pending_video_for_retry():
+    """Videos left pending (e.g. a crash mid-run) are retried on the next run."""
     db = Database(":memory:")
     v = _make_video("abc")
     db.mark_seen(v)
@@ -188,6 +203,7 @@ def test_unseen_videos_returns_pending_video_for_retry():
 
 
 def test_unseen_videos_excludes_done():
+    """Done videos are not retried."""
     db = Database(":memory:")
     v = _make_video("abc")
     db.mark_seen(v)
@@ -197,6 +213,7 @@ def test_unseen_videos_excludes_done():
 
 
 def test_unseen_videos_excludes_review():
+    """Videos sent to review are not retried automatically."""
     db = Database(":memory:")
     v = _make_video("abc")
     db.mark_seen(v)
@@ -206,6 +223,7 @@ def test_unseen_videos_excludes_review():
 
 
 def test_unseen_videos_excludes_skipped():
+    """Skipped (not music) videos are not retried."""
     db = Database(":memory:")
     v = _make_video("abc")
     db.mark_seen(v)
@@ -215,6 +233,7 @@ def test_unseen_videos_excludes_skipped():
 
 
 def test_reset_video_sets_status_to_pending():
+    """--redo puts a finished video back to pending so it runs again."""
     from fme.extract import ExtractionItem, EvidenceItem
     db = Database(":memory:")
     v = _make_video("abc")
@@ -233,6 +252,7 @@ def test_reset_video_sets_status_to_pending():
 
 
 def test_reset_video_clears_findings():
+    """--redo deletes the video's old findings so they aren't mixed with the new ones."""
     from fme.extract import ExtractionItem, EvidenceItem
     db = Database(":memory:")
     v = _make_video("abc")
@@ -250,6 +270,7 @@ def test_reset_video_clears_findings():
 
 
 def test_save_findings_replaces_existing_rows_for_video():
+    """Saving findings twice (a retry) replaces them instead of duplicating rows."""
     from fme.extract import ExtractionItem, EvidenceItem
 
     db = Database(":memory:")
@@ -267,6 +288,7 @@ def test_save_findings_replaces_existing_rows_for_video():
 
 
 def test_added_track_ids_returns_every_recorded_track():
+    """added_track_ids returns every track any video accounts for (used for "no source" list)."""
     db = Database(":memory:")
     db.mark_seen(_make_video("v1"))
     db.mark_seen(_make_video("v2"))

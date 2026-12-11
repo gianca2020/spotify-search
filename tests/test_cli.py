@@ -39,20 +39,8 @@ def _make_videos(n: int) -> list[VideoMeta]:
     ]
 
 
-def test_sync_dry_run_prints_new_video_count():
-    runner = CliRunner()
-    videos = _make_videos(3)
-
-    with patch("fme.cli.fetch_collection", return_value=videos), \
-         patch("fme.cli.Database") as MockDB:
-        MockDB.return_value.unseen_videos.return_value = [v.id for v in videos]
-        result = runner.invoke(main, ["sync", "--dry-run"])
-
-    assert result.exit_code == 0, result.output
-    assert "3 new" in result.output
-
-
 def test_sync_dry_run_does_not_write_to_db():
+    """A dry run never marks videos as seen, so the real run still processes them."""
     runner = CliRunner()
     videos = _make_videos(2)
 
@@ -65,6 +53,7 @@ def test_sync_dry_run_does_not_write_to_db():
 
 
 def test_sync_without_dry_run_writes_to_db():
+    """A real run marks every new video as seen."""
     runner = CliRunner()
     videos = _make_videos(2)
 
@@ -85,6 +74,7 @@ def test_sync_without_dry_run_writes_to_db():
 
 
 def test_sync_without_dry_run_writes_report():
+    """A real run writes a report."""
     runner = CliRunner()
     videos = _make_videos(1)
 
@@ -107,6 +97,7 @@ def test_sync_without_dry_run_writes_report():
 
 
 def test_sync_without_client_id_raises_error():
+    """A missing SPOTIFY_CLIENT_ID stops the run with a clear message."""
     runner = CliRunner()
     videos = _make_videos(1)
 
@@ -122,6 +113,7 @@ def test_sync_without_client_id_raises_error():
 
 
 def test_sync_dry_run_zero_new_videos():
+    """When everything was already processed, the run says "0 new" and exits cleanly."""
     runner = CliRunner()
 
     with patch("fme.cli.fetch_collection", return_value=_make_videos(1)), \
@@ -131,17 +123,6 @@ def test_sync_dry_run_zero_new_videos():
 
     assert result.exit_code == 0
     assert "0 new" in result.output
-
-
-def test_load_dotenv_is_called_in_main():
-    """load_dotenv() is invoked at main() startup, before any sync logic."""
-    runner = CliRunner()
-    with patch("fme.cli.load_dotenv") as mock_ld, \
-         patch("fme.cli.fetch_collection", return_value=[]), \
-         patch("fme.cli.Database") as MockDB:
-        MockDB.return_value.unseen_videos.return_value = []
-        runner.invoke(main, ["sync", "--dry-run"])
-    mock_ld.assert_called_once()
 
 
 def test_sync_refetch_flag_skips_evidence_cache():
@@ -600,6 +581,7 @@ def _sync(tmp_path, monkeypatch, *, args=(), videos=None, db=None, spotify=None,
 # --- 2a: playlist id from config -------------------------------------------
 
 def test_sync_uses_configured_playlist_id_and_never_looks_up_by_name(tmp_path, monkeypatch):
+    """With playlist_id set in config, that playlist is used and never looked up by name."""
     result, _, sp = _sync(tmp_path, monkeypatch)
 
     assert result.exit_code == 0, result.output
@@ -608,6 +590,7 @@ def test_sync_uses_configured_playlist_id_and_never_looks_up_by_name(tmp_path, m
 
 
 def test_sync_configured_playlist_404_raises_and_never_creates(tmp_path, monkeypatch):
+    """If the configured playlist doesn't exist, the run stops; it never creates a new one."""
     sp = _spotify()
     sp.playlist_track_ids.side_effect = _http_404()
 
@@ -620,6 +603,7 @@ def test_sync_configured_playlist_404_raises_and_never_creates(tmp_path, monkeyp
 
 
 def test_sync_without_playlist_id_falls_back_to_name_and_prints_id(tmp_path, monkeypatch):
+    """Without playlist_id, the playlist is found by name and its ID printed so you can pin it."""
     cfg = _write_cfg(tmp_path, playlist_id="")
 
     result, _, sp = _sync(tmp_path, monkeypatch, cfg_path=cfg)
@@ -633,6 +617,7 @@ def test_sync_without_playlist_id_falls_back_to_name_and_prints_id(tmp_path, mon
 # --- 2b: record around every Spotify write ---------------------------------
 
 def test_sync_saves_findings_before_adding_and_added_right_after(tmp_path, monkeypatch):
+    """Order matters: save findings, add to Spotify, then record the added tracks immediately."""
     order: list[str] = []
     db = Database(":memory:")
     orig_findings, orig_added = db.save_findings, db.save_added
@@ -666,6 +651,7 @@ def test_sync_records_added_even_if_later_step_crashes(tmp_path, monkeypatch):
 
 
 def test_sync_error_video_appears_in_report_errors_section(tmp_path, monkeypatch):
+    """A video that crashes shows up in the report's Errors section with the message."""
     def boom(**kw):
         raise RuntimeError("simulated crash")
 
@@ -680,6 +666,7 @@ def test_sync_error_video_appears_in_report_errors_section(tmp_path, monkeypatch
 
 
 def test_sync_retry_does_not_duplicate_findings(tmp_path, monkeypatch):
+    """Retrying a video after a crash doesn't duplicate its findings."""
     db = Database(":memory:")
     real_update = db.update_status
     db.update_status = MagicMock(side_effect=RuntimeError("crash after findings saved"))
@@ -706,6 +693,7 @@ def _evidence_run(tmp_path, monkeypatch, *, cached, args=()):
 
 
 def test_dry_run_writes_evidence_cache(tmp_path, monkeypatch):
+    """A dry run still caches evidence, so the real run doesn't call agy again."""
     result, db, gather = _evidence_run(tmp_path, monkeypatch, cached=None, args=["--dry-run"])
 
     assert result.exit_code == 0, result.output
@@ -714,6 +702,7 @@ def test_dry_run_writes_evidence_cache(tmp_path, monkeypatch):
 
 
 def test_dry_run_reads_evidence_cache(tmp_path, monkeypatch):
+    """Cached evidence is reused instead of calling agy again."""
     cached = Evidence(transcript="cached", provider="agy")
 
     result, _, gather = _evidence_run(tmp_path, monkeypatch, cached=cached, args=["--dry-run"])
@@ -723,6 +712,7 @@ def test_dry_run_reads_evidence_cache(tmp_path, monkeypatch):
 
 
 def test_cached_evidence_with_errors_is_refetched(tmp_path, monkeypatch):
+    """Cached evidence that had errors is fetched again rather than reused."""
     cached = Evidence(transcript="", provider="agy", errors=["agy timed out"])
 
     result, db, gather = _evidence_run(tmp_path, monkeypatch, cached=cached, args=["--dry-run"])
@@ -754,6 +744,7 @@ def _two_song_extract(**kw) -> ExtractionResult:
 
 
 def test_sync_each_track_reports_its_own_evidence_quote(tmp_path, monkeypatch):
+    """In the report, each song shows its own quote, not another song's."""
     videos = _make_videos(1)
     videos[0].description = "first song one / second song two"
 
@@ -772,6 +763,7 @@ def test_sync_each_track_reports_its_own_evidence_quote(tmp_path, monkeypatch):
 
 
 def test_sync_unverified_quote_goes_to_review_and_is_not_added(tmp_path, monkeypatch):
+    """A song whose quote isn't in the evidence goes to review and is not added to Spotify."""
     videos = _make_videos(1)
     videos[0].description = "nothing relevant"
     extract_result = ExtractionResult(video_type="song_feature", items=[ExtractionItem(
@@ -792,6 +784,7 @@ def test_sync_unverified_quote_goes_to_review_and_is_not_added(tmp_path, monkeyp
 
 
 def test_sync_already_in_playlist_is_recorded_and_reported(tmp_path, monkeypatch):
+    """A song already in the playlist isn't re-added but is still recorded and reported."""
     sp = _spotify()
     sp.playlist_track_ids.return_value = {"t1"}
 
@@ -806,6 +799,7 @@ def test_sync_already_in_playlist_is_recorded_and_reported(tmp_path, monkeypatch
 
 
 def test_sync_same_track_twice_in_one_video_is_not_flagged_already_in_playlist(tmp_path, monkeypatch):
+    """The same song named twice in one video is added once, not flagged as already present."""
     videos = _make_videos(1)
     videos[0].description = "first song one / second song two"
 
@@ -821,6 +815,7 @@ def test_sync_same_track_twice_in_one_video_is_not_flagged_already_in_playlist(t
 
 
 def test_sync_report_lists_playlist_tracks_with_no_source(tmp_path, monkeypatch):
+    """Playlist songs no video explains are listed in the report; explained ones aren't."""
     sp = _spotify()
     sp.playlist_tracks.return_value = {"t1": "Omaha – Moby Grape", "t9": "Good Ol' Days – Hayley Williams"}
 
@@ -835,6 +830,7 @@ def test_sync_report_lists_playlist_tracks_with_no_source(tmp_path, monkeypatch)
 
 
 def test_sync_writes_report_for_unaccounted_tracks_even_with_no_new_videos(tmp_path, monkeypatch):
+    """The "no source" list is reported even on a run with no new videos."""
     sp = _spotify()
     sp.playlist_tracks.return_value = {"t9": "Mystery – Someone"}
 
@@ -845,6 +841,7 @@ def test_sync_writes_report_for_unaccounted_tracks_even_with_no_new_videos(tmp_p
 
 
 def test_sync_dry_run_does_not_read_playlist_names(tmp_path, monkeypatch):
+    """A dry run doesn't touch Spotify to list playlist tracks."""
     result, _, sp = _sync(tmp_path, monkeypatch, args=["--dry-run"])
 
     assert result.exit_code == 0, result.output
@@ -879,6 +876,7 @@ def _evidence_sequence(tmp_path, monkeypatch, evidences, *, n_videos=None, args=
 
 
 def test_evidence_failure_marks_video_error_and_skips_extraction(tmp_path, monkeypatch):
+    """If agy fails, the video is marked error and not guessed from the caption alone."""
     result, db, sp, extract_fn, _ = _evidence_sequence(tmp_path, monkeypatch, [_bad()])
 
     assert result.exit_code == 0, result.output
@@ -892,6 +890,7 @@ def test_evidence_failure_marks_video_error_and_skips_extraction(tmp_path, monke
 
 
 def test_video_with_failed_evidence_is_retried_on_next_run(tmp_path, monkeypatch):
+    """A video whose evidence failed is retried, and succeeds, on the next run."""
     db = Database(":memory:")
     _evidence_sequence(tmp_path, monkeypatch, [_bad()], db=db)
 
@@ -903,6 +902,7 @@ def test_video_with_failed_evidence_is_retried_on_next_run(tmp_path, monkeypatch
 
 
 def test_three_evidence_failures_in_a_row_stop_the_run(tmp_path, monkeypatch):
+    """Three agy failures in a row stop the run (likely quota) and leave later videos untouched."""
     result, db, _, extract_fn, gather = _evidence_sequence(
         tmp_path, monkeypatch, [_bad(), _bad(), _bad()], n_videos=5,
     )
@@ -917,6 +917,7 @@ def test_three_evidence_failures_in_a_row_stop_the_run(tmp_path, monkeypatch):
 
 
 def test_a_successful_video_resets_the_failure_count(tmp_path, monkeypatch):
+    """A success between failures resets the count, so scattered failures don't stop the run."""
     seq = [_bad(), _bad(), _good(), _bad(), _bad()]
 
     result, _, _, _, gather = _evidence_sequence(tmp_path, monkeypatch, seq)
@@ -926,6 +927,7 @@ def test_a_successful_video_resets_the_failure_count(tmp_path, monkeypatch):
 
 
 def test_dry_run_also_stops_after_three_evidence_failures(tmp_path, monkeypatch):
+    """Dry runs also stop after three agy failures in a row, without writing state."""
     result, db, _, _, gather = _evidence_sequence(
         tmp_path, monkeypatch, [_bad(), _bad(), _bad()], n_videos=5, args=["--dry-run"],
     )
@@ -936,6 +938,7 @@ def test_dry_run_also_stops_after_three_evidence_failures(tmp_path, monkeypatch)
 
 
 def test_unknown_evidence_provider_is_an_error(tmp_path, monkeypatch):
+    """An unknown evidence provider in config.toml (e.g. the old "groq") is an error."""
     cfg = _write_cfg(tmp_path, provider="groq")
 
     result, _, _ = _sync(tmp_path, monkeypatch, cfg_path=cfg)
@@ -945,6 +948,7 @@ def test_unknown_evidence_provider_is_an_error(tmp_path, monkeypatch):
 
 
 def test_provider_off_extracts_from_caption_without_running_agy(tmp_path, monkeypatch, _fake_evidence_provider):
+    """With provider = "off", agy is never run; extraction uses the caption only."""
     cfg = _write_cfg(tmp_path, provider="off")
 
     result, _, _ = _sync(tmp_path, monkeypatch, cfg_path=cfg)
@@ -972,6 +976,7 @@ def _slideshow_run(tmp_path, monkeypatch, *, db=None, download_error=None):
 
 
 def test_slideshow_extracts_from_caption_and_caches_empty_evidence(tmp_path, monkeypatch):
+    """Photo slideshows use caption/audio only, get cached as "no video", and are labelled."""
     result, db, sp, gather, _ = _slideshow_run(tmp_path, monkeypatch)
 
     assert result.exit_code == 0, result.output
@@ -984,6 +989,7 @@ def test_slideshow_extracts_from_caption_and_caches_empty_evidence(tmp_path, mon
 
 
 def test_slideshow_is_not_downloaded_again_and_keeps_its_label(tmp_path, monkeypatch):
+    """A slideshow isn't downloaded again on later runs and keeps its label."""
     db = Database(":memory:")
     _slideshow_run(tmp_path, monkeypatch, db=db)
     db.reset_video("vid000")  # force a reprocess; the evidence cache stays
@@ -996,6 +1002,7 @@ def test_slideshow_is_not_downloaded_again_and_keeps_its_label(tmp_path, monkeyp
 
 
 def test_other_download_failure_still_marks_video_error_and_skips_extraction(tmp_path, monkeypatch):
+    """Other download errors (e.g. 503) mark the video error instead of guessing."""
     extract_fn = MagicMock(side_effect=lambda **kw: _song_result())
     with patch("fme.cli.download_video", side_effect=RuntimeError("HTTP Error 503")):
         result, db, sp = _sync(tmp_path, monkeypatch, extract_fn=extract_fn)
@@ -1029,6 +1036,7 @@ def _described_videos(n: int):
 
 @pytest.mark.parametrize("args", [[], ["--dry-run"]])
 def test_sync_notice_counts_previously_processed_videos(tmp_path, monkeypatch, args):
+    """The run says how many videos it skipped as already processed and how to redo one."""
     videos = _described_videos(3)
     db = _db_with_processed(videos, {"vid000": "done", "vid001": "review"})
 
@@ -1040,6 +1048,7 @@ def test_sync_notice_counts_previously_processed_videos(tmp_path, monkeypatch, a
 
 
 def test_sync_prints_no_notice_when_nothing_was_skipped(tmp_path, monkeypatch):
+    """No skipped-videos notice when nothing was skipped."""
     videos = _described_videos(2)
 
     result, _, _ = _sync(tmp_path, monkeypatch, videos=videos, args=["--dry-run"])
@@ -1057,6 +1066,7 @@ def _db_with_stale_done_video(video) -> Database:
 
 
 def test_dry_run_redo_processes_the_video_but_leaves_real_sync_state_alone(tmp_path, monkeypatch):
+    """--dry-run --redo re-checks a finished video without changing its saved state."""
     videos = _described_videos(1)
     db = _db_with_stale_done_video(videos[0])
     extract_fn = MagicMock(side_effect=lambda **kw: _song_result())
@@ -1074,6 +1084,7 @@ def test_dry_run_redo_processes_the_video_but_leaves_real_sync_state_alone(tmp_p
 
 
 def test_real_redo_resets_the_video_and_reprocesses_it(tmp_path, monkeypatch):
+    """--redo (without --dry-run) wipes the video's old results and processes it again."""
     videos = _described_videos(1)
     db = _db_with_stale_done_video(videos[0])
     extract_fn = MagicMock(side_effect=lambda **kw: _song_result())

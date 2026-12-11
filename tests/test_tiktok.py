@@ -44,12 +44,14 @@ def fake_ydl_factory(playlist: dict):
 
 
 def test_fetch_collection_returns_video_meta_list():
+    """Every video in the TikTok collection comes back as a VideoMeta."""
     videos = fetch_collection("https://fake.url", ydl_class=fake_ydl_factory(FAKE_PLAYLIST))
     assert len(videos) == 5
     assert all(isinstance(v, VideoMeta) for v in videos)
 
 
 def test_fetch_collection_parses_fields():
+    """id, url, uploader, duration and caption are read from yt-dlp's data correctly."""
     videos = fetch_collection("https://fake.url", ydl_class=fake_ydl_factory(FAKE_PLAYLIST))
     v = videos[0]
     assert v.id == "vid0000"
@@ -60,6 +62,7 @@ def test_fetch_collection_parses_fields():
 
 
 def test_fetch_collection_uses_extract_flat_and_impersonate():
+    """The collection is read in one cheap "flat" call, quietly, without per-video requests."""
     seen_opts: list[dict] = []
 
     class CapturingYDL:
@@ -90,6 +93,7 @@ def test_impersonate_target_import_path():
 
 
 def test_fetch_collection_handles_missing_optional_fields():
+    """A video with no track or artists doesn't crash the fetch."""
     sparse_entries = [{"id": "abc123", "webpage_url": "https://tiktok.com/abc"}]
     playlist = {"_type": "playlist", "entries": sparse_entries}
     videos = fetch_collection("https://fake.url", ydl_class=fake_ydl_factory(playlist))
