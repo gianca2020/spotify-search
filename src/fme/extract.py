@@ -155,14 +155,16 @@ def is_creator_audio(track: str, uploader: str) -> bool:
 
 
 def parse_llm_response(text: str) -> ExtractionResult:
-    """Parse LLM output into an ExtractionResult, tolerating code fences."""
+    """Parse LLM output into an ExtractionResult, tolerating code fences and surrounding text."""
     # Strip ```json ... ``` or ``` ... ``` fences
     text = text.strip()
     m = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
     if m:
         text = m.group(1).strip()
     try:
-        data = json.loads(text)
+        # Decode the first JSON object and ignore any text before or after it.
+        start = text.find("{")
+        data, _ = json.JSONDecoder().raw_decode(text[start:] if start >= 0 else text)
         return ExtractionResult.model_validate(data)
     except Exception as exc:
         raise ExtractionError(f"unparseable LLM response: {exc}") from exc
