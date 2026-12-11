@@ -16,6 +16,7 @@ def _make_review(title="Cosmia", artist="Joanna Newsom", kind="song", reason="no
 
 
 def test_write_report_creates_file():
+    """write_report creates the Markdown file."""
     report = [VideoReport(video_id="vid001", url="https://t.tt/1", status="done", added=[_make_added()], review=[])]
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "2026-12-04.md"
@@ -24,6 +25,7 @@ def test_write_report_creates_file():
 
 
 def test_write_report_contains_date_header():
+    """The report's heading includes the run date."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "2026-12-04.md"
         write_report([], path)
@@ -32,6 +34,7 @@ def test_write_report_contains_date_header():
 
 
 def test_write_report_lists_added_tracks():
+    """Added songs appear in the report with title and artist."""
     added = _make_added(title="The Rat", artist="The Walkmen")
     report = [VideoReport("v1", "https://t.tt/1", "done", added=[added], review=[])]
     with tempfile.TemporaryDirectory() as tmp:
@@ -43,6 +46,7 @@ def test_write_report_lists_added_tracks():
 
 
 def test_write_report_shows_evidence_quote():
+    """The quote behind each added song is shown, so you can audit it."""
     added = _make_added(source="transcript", quote="the rat by the walkmen is incredible")
     report = [VideoReport("v1", "https://t.tt/1", "done", added=[added], review=[])]
     with tempfile.TemporaryDirectory() as tmp:
@@ -53,6 +57,7 @@ def test_write_report_shows_evidence_quote():
 
 
 def test_write_report_has_review_section():
+    """Songs needing review get their own section."""
     rev = _make_review(title="Cosmia", artist="Joanna Newsom")
     report = [VideoReport("v1", "https://t.tt/1", "review", added=[], review=[rev])]
     with tempfile.TemporaryDirectory() as tmp:
@@ -65,6 +70,7 @@ def test_write_report_has_review_section():
 
 
 def test_write_report_summary_counts():
+    """The summary counts tracks added and videos needing review."""
     report = [
         VideoReport("v1", "https://t.tt/1", "done", added=[_make_added()], review=[]),
         VideoReport("v2", "https://t.tt/2", "review", added=[], review=[_make_review()]),
@@ -86,6 +92,7 @@ def _render(videos, **kw) -> str:
 
 
 def test_report_track_line_shows_spotify_match_and_verified_voiceover_quote():
+    """Each song line shows what Spotify matched, the score, and the checked quote."""
     added = _make_added(title="Omaha", artist="Moby Grape", quote="Moby Grape, Omaha",
                         spotify_name="Omaha", spotify_artist="Moby Grape", score=0.97)
     text = _render([VideoReport("v1", "https://t.tt/1", "done", added=[added])])
@@ -95,6 +102,7 @@ def test_report_track_line_shows_spotify_match_and_verified_voiceover_quote():
 
 
 def test_report_labels_every_source_plainly():
+    """Sources use plain labels: voiceover, on-screen, caption, TikTok audio."""
     lines = [EvidenceLine("transcript", "a"), EvidenceLine("onscreen", "b"),
              EvidenceLine("caption", "c"), EvidenceLine("track", "d")]
     added = TrackAdded(title="T", artist="A", kind="song", evidence=lines)
@@ -105,6 +113,7 @@ def test_report_labels_every_source_plainly():
 
 
 def test_report_marks_unverified_quote():
+    """A quote that wasn't found in the evidence is flagged with ✗."""
     added = _make_added(verified=False)
     text = _render([VideoReport("v1", "u", "done", added=[added])])
 
@@ -112,6 +121,7 @@ def test_report_marks_unverified_quote():
 
 
 def test_report_marks_tiktok_audio_fallback():
+    """Songs taken only from TikTok's attached audio are labelled as a fallback."""
     added = TrackAdded(title="T", artist="A", kind="song",
                        evidence=[EvidenceLine("track", "T")])
     text = _render([VideoReport("v1", "u", "done", added=[added])])
@@ -120,6 +130,7 @@ def test_report_marks_tiktok_audio_fallback():
 
 
 def test_report_marks_already_in_playlist():
+    """Songs that were already in the playlist are marked as such."""
     added = _make_added(already_in_playlist=True)
     text = _render([VideoReport("v1", "u", "done", added=[added])])
 
@@ -127,6 +138,7 @@ def test_report_marks_already_in_playlist():
 
 
 def test_report_video_header_has_url_truncated_caption_and_attached_track():
+    """Each video shows its link, a shortened caption (150 chars) and its attached track."""
     v = VideoReport("v1", "https://t.tt/1", "done", added=[_make_added()],
                     caption="x" * 400, attached_track="Omaha — Moby Grape")
     text = _render([v])
@@ -137,6 +149,7 @@ def test_report_video_header_has_url_truncated_caption_and_attached_track():
 
 
 def test_report_review_item_shows_evidence_and_reason():
+    """Review items show why they're in review and the quote behind them."""
     rev = TrackReview(title="Cosmia", artist="Joanna Newsom", kind="song", reason="quote_not_in_evidence",
                       evidence=[EvidenceLine("onscreen", "cosmia", verified=False)])
     text = _render([VideoReport("v1", "u", "review", review=[rev])])
@@ -146,6 +159,7 @@ def test_report_review_item_shows_evidence_and_reason():
 
 
 def test_report_lists_playlist_tracks_with_no_source():
+    """Playlist songs that no video explains are listed under "In playlist, no source"."""
     text = _render([], unaccounted=["Good Ol' Days – Hayley Williams"])
 
     assert "## In playlist, no source" in text
@@ -153,10 +167,12 @@ def test_report_lists_playlist_tracks_with_no_source():
 
 
 def test_report_omits_unaccounted_section_when_none():
+    """The "no source" section is left out when there's nothing to list."""
     assert "no source" not in _render([], unaccounted=[])
 
 
 def test_report_summary_separates_new_and_already_in_playlist():
+    """The summary counts newly added and already-present songs separately."""
     added = [_make_added(), _make_added(title="Other", already_in_playlist=True)]
     text = _render([VideoReport("v1", "u", "done", added=added)])
 
@@ -165,6 +181,7 @@ def test_report_summary_separates_new_and_already_in_playlist():
 
 
 def test_report_labels_photo_slideshow_videos():
+    """Photo slideshows are labelled, since only caption and audio could be used."""
     v = VideoReport("v1", "https://t.tt/1", "done", added=[_make_added()],
                     note="no video (photo slideshow) — caption/TikTok audio only")
 

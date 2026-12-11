@@ -16,6 +16,7 @@ from fme.evidence import AgyProvider, Evidence, NoVideoStreamError, download_vid
 # ---------------------------------------------------------------------------
 
 def test_evidence_defaults():
+    """Empty evidence has blank text and no errors."""
     ev = Evidence(provider="agy")
     assert ev.transcript == ""
     assert ev.onscreen == ""
@@ -51,6 +52,7 @@ def _gather(run: _FakeRun, tmp_path: Path, hints: str = "", **provider_kwargs) -
 
 
 def test_agy_happy_path_parses_spoken_and_onscreen(tmp_path):
+    """agy's answer is split into the voiceover (transcript) and the on-screen text."""
     run = _FakeRun(_envelope(json.dumps({"spoken": "hi there", "onscreen": "1. Omaha - Moby Grape"})))
 
     ev = _gather(run, tmp_path)
@@ -62,6 +64,7 @@ def test_agy_happy_path_parses_spoken_and_onscreen(tmp_path):
 
 
 def test_agy_runs_headless_in_video_dir_with_file_ref_and_hints(tmp_path):
+    """agy is called non-interactively, from the video's folder, with the file and caption hints in the prompt."""
     run = _FakeRun(_envelope(json.dumps({"spoken": "", "onscreen": ""})))
 
     _gather(run, tmp_path, hints="Moby Grape Omaha caption", timeout_s=99)
@@ -78,6 +81,7 @@ def test_agy_runs_headless_in_video_dir_with_file_ref_and_hints(tmp_path):
 
 
 def test_agy_passes_model_and_command_when_configured(tmp_path):
+    """The model and agy path from config.toml are passed through."""
     run = _FakeRun(_envelope(json.dumps({"spoken": "", "onscreen": ""})))
 
     _gather(run, tmp_path, model="some-model", command="/opt/bin/agy")
@@ -88,6 +92,7 @@ def test_agy_passes_model_and_command_when_configured(tmp_path):
 
 
 def test_agy_strips_code_fences_from_response(tmp_path):
+    """agy's JSON is still read when it's wrapped in ```json fences."""
     fenced = '```json\n{"spoken": "s", "onscreen": "o"}\n```'
 
     ev = _gather(_FakeRun(_envelope(fenced)), tmp_path)
@@ -96,6 +101,7 @@ def test_agy_strips_code_fences_from_response(tmp_path):
 
 
 def test_agy_joins_onscreen_list(tmp_path):
+    """On-screen text returned as a list is joined into one block, one line per entry."""
     resp = json.dumps({"spoken": "", "onscreen": ["Omaha", "Moby Grape"]})
 
     ev = _gather(_FakeRun(_envelope(resp)), tmp_path)
@@ -112,6 +118,7 @@ def test_agy_joins_onscreen_list(tmp_path):
     (_FakeRun(stdout=_envelope("I could not watch that")), "unparseable"),
 ])
 def test_agy_failures_are_captured_in_errors_not_raised(run, expect, tmp_path):
+    """Any agy failure (quota, timeout, missing, bad output) is recorded as an error, never a crash."""
     ev = _gather(run, tmp_path)
 
     assert ev.transcript == "" and ev.onscreen == ""
@@ -140,6 +147,7 @@ def _fake_ydl(info: dict, seen_opts: dict):
 
 
 def test_download_video_requests_format_with_video_and_audio(tmp_path):
+    """Downloads ask for a single file with both video and audio, up to 720p."""
     seen: dict = {}
     info = {"id": "1", "requested_downloads": [{"filepath": str(tmp_path / "1.mp4"), "vcodec": "h264"}]}
 
@@ -152,6 +160,7 @@ def test_download_video_requests_format_with_video_and_audio(tmp_path):
 
 
 def test_download_video_raises_when_result_has_no_video_stream(tmp_path):
+    """An audio-only download is reported as "no video" (a photo slideshow)."""
     info = {"id": "1", "requested_downloads": [{"filepath": str(tmp_path / "1.m4a"), "vcodec": "none"}]}
 
     with pytest.raises(NoVideoStreamError):
@@ -159,6 +168,7 @@ def test_download_video_raises_when_result_has_no_video_stream(tmp_path):
 
 
 def test_download_video_maps_format_not_available_to_no_video_stream(tmp_path):
+    """yt-dlp's "format not available" error means a photo slideshow, not a failure."""
     class BoomYDL:
         def __init__(self, opts): ...
         def __enter__(self): return self
@@ -171,6 +181,7 @@ def test_download_video_maps_format_not_available_to_no_video_stream(tmp_path):
 
 
 def test_download_video_other_errors_propagate_unchanged(tmp_path):
+    """Other download errors (e.g. HTTP 503) are real failures and are passed on unchanged."""
     class BoomYDL:
         def __init__(self, opts): ...
         def __enter__(self): return self
