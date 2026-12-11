@@ -186,9 +186,8 @@ def _match_artist(
         return cm  # low confidence — no track calls
 
     n = query.n or 1
-    tracks_raw = client.artist_top_tracks(best_candidate["id"], n=n, market=market)  # type: ignore[attr-defined]
-    if not tracks_raw:
-        tracks_raw = client.artist_tracks_via_search(best_candidate["id"], best_candidate["name"], n=n, market=market)  # type: ignore[attr-defined]
+    # /artists/{id}/top-tracks is removed for dev-mode apps (always 403), so search instead.
+    tracks_raw = client.artist_tracks_via_search(best_candidate["id"], best_candidate["name"], n=n, market=market)  # type: ignore[attr-defined]
 
     cm.tracks = [
         MatchedTrack(

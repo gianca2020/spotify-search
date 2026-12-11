@@ -482,45 +482,6 @@ def spotify_check(playlist: str) -> None:
         raise click.ClickException(str(e)) from e
 
 
-@main.command("spotify-top-tracks-check")
-@click.option("--artist", "artist_name", default="Mazzy Star", show_default=True,
-              help="Artist to look up.")
-@click.option("--n", default=5, show_default=True, help="Number of top tracks to fetch.")
-def spotify_top_tracks_check(artist_name: str, n: int) -> None:
-    """Verify that artist_top_tracks works for this app in Spotify's development mode."""
-    client_id = os.environ.get("SPOTIFY_CLIENT_ID", "")
-    if not client_id:
-        raise click.ClickException(
-            "SPOTIFY_CLIENT_ID is not set. Add it to your .env file."
-        )
-    try:
-        client = SpotifyClient.from_auth(client_id)
-
-        click.echo(f"Searching for artist '{artist_name}'…")
-        artists = client.search_artist(artist_name)
-        if not artists:
-            raise click.ClickException(f"No artist found for '{artist_name}'.")
-
-        artist = artists[0]
-        click.echo(f"Found: {artist['name']} (id={artist['id']})")
-
-        click.echo(f"Fetching top {n} tracks…")
-        tracks = client.artist_top_tracks(artist["id"], n=n)
-        if not tracks:
-            click.echo(
-                "⚠  artist_top_tracks returned no tracks (likely 403 in dev mode).\n"
-                "   Auto-adding artist queries will be skipped until the app leaves dev mode.\n"
-                "   Artist items will be routed to the review report instead."
-            )
-        else:
-            click.echo(f"\nTop {len(tracks)} track(s) for {artist['name']}:")
-            for t in tracks:
-                click.echo(f"  {t['name']}  ({', '.join(t['artists'])})")
-
-    except SpotifyQuotaError as e:
-        raise click.ClickException(str(e)) from e
-
-
 @main.command()
 @click.option("--fixture", default="tests/fixtures/collection_labeled.csv", show_default=True)
 @click.option("--config", default=_DEFAULT_CONFIG, show_default=True)

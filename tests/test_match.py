@@ -211,14 +211,13 @@ def _album_query(title="She Hangs Brightly", artist="Mazzy Star", n=2):
 
 def _fake_collection_client(
     artist_results=None,
-    top_tracks=None,
     fallback_tracks=None,
     album_results=None,
     album_track_results=None,
 ):
-    client = MagicMock()
+    # spec: the removed top-tracks endpoint is not available, so calling it raises AttributeError.
+    client = MagicMock(spec=["search_artist", "artist_tracks_via_search", "search_album", "album_tracks"])
     client.search_artist.return_value = artist_results or []
-    client.artist_top_tracks.return_value = top_tracks if top_tracks is not None else []
     client.artist_tracks_via_search.return_value = fallback_tracks or []
     client.search_album.return_value = album_results or []
     client.album_tracks.return_value = album_track_results or []
@@ -247,7 +246,7 @@ def test_find_collection_match_artist_exact_match_returns_collection():
     """Artist exact match returns CollectionMatch with the top track."""
     client = _fake_collection_client(
         artist_results=[{"id": "artist1", "name": "Mazzy Star"}],
-        top_tracks=[{"id": "t1", "name": "Fade Into You", "artists": ["Mazzy Star"]}],
+        fallback_tracks=[{"id": "t1", "name": "Fade Into You", "artist": "Mazzy Star"}],
     )
     result = find_collection_match(client, _artist_query("Mazzy Star", n=1))
     assert isinstance(result, CollectionMatch)
@@ -260,17 +259,16 @@ def test_find_collection_match_beach_does_not_match_beach_house():
     """'Beach' must not match 'Beach House' — score below min_match_score."""
     client = _fake_collection_client(
         artist_results=[{"id": "bh1", "name": "Beach House"}],
-        top_tracks=[{"id": "t1", "name": "Myth", "artists": ["Beach House"]}],
+        fallback_tracks=[{"id": "t1", "name": "Myth", "artist": "Beach House"}],
     )
     result = find_collection_match(client, _artist_query("Beach", n=1), min_match_score=0.85)
     assert result is None or (result is not None and len(result.tracks) == 0)
 
 
-def test_find_collection_match_artist_uses_fallback_when_top_tracks_empty():
-    """When artist_top_tracks returns [], fall back to artist_tracks_via_search."""
+def test_find_collection_match_artist_finds_tracks_via_search():
+    """Artist tracks come from artist_tracks_via_search (top-tracks is removed for dev-mode apps)."""
     client = _fake_collection_client(
         artist_results=[{"id": "artist1", "name": "Mazzy Star"}],
-        top_tracks=[],
         fallback_tracks=[{"id": "t2", "name": "Halah", "artist": "Mazzy Star"}],
     )
     result = find_collection_match(client, _artist_query("Mazzy Star", n=1))
@@ -292,7 +290,6 @@ def test_find_collection_match_below_review_floor_returns_none():
         review_floor=0.70,
     )
     assert result is None
-    client.artist_top_tracks.assert_not_called()
     client.artist_tracks_via_search.assert_not_called()
 
 
@@ -313,7 +310,6 @@ def test_find_collection_match_low_confidence_returns_collection_with_empty_trac
     assert result is not None
     assert isinstance(result, CollectionMatch)
     assert result.tracks == []
-    client.artist_top_tracks.assert_not_called()
 
 
 def test_find_collection_match_album_top_n_returns_n_tracks():

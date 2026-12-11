@@ -312,29 +312,6 @@ class SpotifyClient:
             if item.get("id")
         ]
 
-    def artist_top_tracks(self, artist_id: str, n: int = 5, market: str = "US") -> list[dict]:
-        """Return up to n top tracks for the given artist ID.
-
-        Returns [] when the endpoint is not available (403 — common in dev-mode apps).
-        """
-        import httpx as _httpx
-        try:
-            data = self._get(f"/artists/{artist_id}/top-tracks", params={"market": market})
-        except _httpx.HTTPStatusError as e:
-            if e.response.status_code in (403, 400):
-                return []
-            raise
-        tracks = data.get("tracks", [])[:n]
-        return [
-            {
-                "id": t["id"],
-                "name": t.get("name", ""),
-                "artists": [a["name"] for a in t.get("artists", [])],
-            }
-            for t in tracks
-            if t.get("id")
-        ]
-
     def search_album(self, title: str, artist: str) -> list[dict]:
         """Return up to 5 albums as [{id, name, artist, album_type}, ...] matching title and artist."""
         q = f'album:"{title}" artist:"{artist}"' if artist else f'album:"{title}"'
@@ -390,7 +367,8 @@ class SpotifyClient:
     ) -> list[dict]:
         """Fallback: search tracks by artist name and filter to those by this artist ID.
 
-        Used when artist_top_tracks returns [] (403 in dev mode).
+        Spotify's top-tracks endpoint is removed for dev-mode apps, so this is how an
+        artist's tracks are found.
         Returns up to n tracks as [{id, name, artist}, ...].
         """
         data = self._get(

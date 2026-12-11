@@ -58,6 +58,22 @@ def test_parse_llm_response_bare_json():
     assert result.video_type == "not_music_rec"
     assert result.items == []
 
+def test_parse_llm_response_ignores_text_after_json():
+    trailing = '{"video_type": "not_music_rec", "items": []}\n\nNote: no music was recommended.'
+    result = parse_llm_response(trailing)
+    assert result.video_type == "not_music_rec"
+
+
+def test_parse_llm_response_ignores_text_before_json():
+    result = parse_llm_response('Here is the JSON:\n{"video_type": "not_music_rec", "items": []}')
+    assert result.video_type == "not_music_rec"
+
+
+def test_parse_llm_response_truncated_json_still_raises():
+    with pytest.raises(ExtractionError):
+        parse_llm_response('{"video_type": "song_feature", "items": [')
+
+
 def test_parse_llm_response_invalid_raises_extraction_error():
     with pytest.raises(ExtractionError):
         parse_llm_response("not json at all")

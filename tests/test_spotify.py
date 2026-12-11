@@ -237,7 +237,7 @@ def test_search_tracks_returns_empty_on_no_results():
 
 
 # ---------------------------------------------------------------------------
-# New Spotify methods: search_artist, artist_top_tracks, search_album, album_tracks
+# New Spotify methods: search_artist, search_album, album_tracks
 # ---------------------------------------------------------------------------
 
 def test_search_artist_returns_artist_list():
@@ -257,41 +257,6 @@ def test_search_artist_returns_artist_list():
     results = client.search_artist("Mazzy Star")
     assert len(results) == 2
     assert results[0] == {"id": "artist1", "name": "Mazzy Star"}
-
-
-def test_artist_top_tracks_returns_tracks():
-    client = SpotifyClient(
-        client_id="test-id",
-        access_token="fake-token",
-        _http=_build_http(
-            get_responses=[
-                _resp("GET", 200, {"tracks": [
-                    {"id": "t1", "name": "Fade Into You", "artists": [{"name": "Mazzy Star"}]},
-                    {"id": "t2", "name": "Halah", "artists": [{"name": "Mazzy Star"}]},
-                    {"id": "t3", "name": "Flowers in December", "artists": [{"name": "Mazzy Star"}]},
-                ]}),
-            ],
-            post_responses=[],
-        ),
-    )
-    results = client.artist_top_tracks("artist1", n=2)
-    assert len(results) == 2
-    assert results[0]["id"] == "t1"
-    assert results[0]["artists"] == ["Mazzy Star"]
-
-
-def test_artist_top_tracks_returns_empty_on_403():
-    """Dev-mode apps get 403 on top-tracks; method returns [] gracefully."""
-    client = SpotifyClient(
-        client_id="test-id",
-        access_token="fake-token",
-        _http=_build_http(
-            get_responses=[_resp("GET", 403, {"error": {"status": 403, "message": "Forbidden"}})],
-            post_responses=[],
-        ),
-    )
-    results = client.artist_top_tracks("artist1", n=5)
-    assert results == []
 
 
 def test_search_album_returns_album_list():
@@ -336,22 +301,6 @@ def test_album_tracks_returns_tracks_up_to_n():
 # ---------------------------------------------------------------------------
 # New Task 1 tests: market param, pagination, album_type, fallback search
 # ---------------------------------------------------------------------------
-
-def test_artist_top_tracks_sends_market_param():
-    """artist_top_tracks must include market in the query params."""
-    mock_http = _build_http(
-        get_responses=[
-            _resp("GET", 200, {"tracks": [
-                {"id": "t1", "name": "Fade Into You", "artists": [{"name": "Mazzy Star"}]},
-            ]}),
-        ],
-        post_responses=[],
-    )
-    client = SpotifyClient(client_id="test-id", access_token="fake-token", _http=mock_http)
-    client.artist_top_tracks("artist1", n=1, market="US")
-    call_params = mock_http.get.call_args.kwargs.get("params") or {}
-    assert call_params.get("market") == "US"
-
 
 def test_album_tracks_full_follows_pagination():
     """album_tracks(n=None) must follow the 'next' link to retrieve all pages."""
@@ -427,6 +376,19 @@ def test_artist_tracks_via_search_filters_by_artist_id():
     assert len(results) == 1
     assert results[0]["id"] == "t1"
     assert results[0]["name"] == "Fade Into You"
+
+
+def test_artist_tracks_via_search_never_calls_top_tracks_endpoint():
+    """The top-tracks endpoint always 403s for dev-mode apps; only /search may be used."""
+    mock_http = _build_http(
+        get_responses=[_resp("GET", 200, {"tracks": {"items": []}})],
+        post_responses=[],
+    )
+    client = SpotifyClient(client_id="test-id", access_token="fake-token", _http=mock_http)
+    client.artist_tracks_via_search("artist1", "Mazzy Star", n=5, market="US")
+    called = [str(c) for c in mock_http.get.call_args_list]
+    assert called and all("top-tracks" not in c for c in called)
+    assert not hasattr(client, "artist_top_tracks")
 
 
 # ---------------------------------------------------------------------------
